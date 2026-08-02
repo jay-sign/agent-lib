@@ -1651,15 +1651,15 @@ class Agent:
         # accounts restricted, ANTIGRAVITY is temporarily disabled until the
         # underlying issue is investigated and resolved.
 
-        if client_type.upper() == "ANTIGRAVITY":
-            raise RuntimeError(
-                "The ANTIGRAVITY client is temporarily disabled.\n"
-                "Using it may trigger a Google Cloud Code API TOS_VIOLATION\n"
-                "which disables the service for your account (HTTP 403).\n"
-                "Please use one of the supported clients instead:\n"
-                "  - GEMINI-CLI\n"
-                "  - CODEX"
-            )
+        # if client_type.upper() == "ANTIGRAVITY":
+        #     raise RuntimeError(
+        #         "The ANTIGRAVITY client is temporarily disabled.\n"
+        #         "Using it may trigger a Google Cloud Code API TOS_VIOLATION\n"
+        #         "which disables the service for your account (HTTP 403).\n"
+        #         "Please use one of the supported clients instead:\n"
+        #         "  - GEMINI-CLI\n"
+        #         "  - CODEX"
+        #     )
 
         self.name: str | None = None # Auto-set by with_context() (e.g. "coder.txt" → "coder"). Used as key in Agent.parallel() results.
         self.model = model
