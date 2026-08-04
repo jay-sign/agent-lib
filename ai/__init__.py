@@ -1278,7 +1278,11 @@ class ToolKit:
                 else:
                     trace.append({"role": "model", "parts": [part]})
             elif sr.has_tool_calls:
-                model_parts = [tc.to_part() for tc in sr.tool_calls]
+                model_parts = []
+                for tc in sr.tool_calls:
+                    if not tc.thought_signature and sr.thought_signature:
+                        tc.thought_signature = sr.thought_signature
+                    model_parts.append(tc.to_part())
                 _items = sr.codex_reasoning_items if agent_ct == "CODEX" else None
                 if _items:
                     model_parts = _codex_reasoning_trace_parts(_items) + model_parts
@@ -1316,7 +1320,11 @@ class ToolKit:
             else:
                 trace.append({"role": "model", "parts": [part]})
         elif result.has_tool_calls:
-            model_parts = [tc.to_part() for tc in result.tool_calls]
+            model_parts = []
+            for tc in result.tool_calls:
+                if not tc.thought_signature and result.thought_signature:
+                    tc.thought_signature = result.thought_signature
+                model_parts.append(tc.to_part())
             if agent.client_type == "CODEX":
                 _items = getattr(result, '_codex_reasoning_items', None) or \
                          (getattr(result.tool_calls[0], '_codex_reasoning_items', None) if result.tool_calls else None)
@@ -1483,7 +1491,11 @@ class AgentSession:
         def update_history(sr: StreamingResponse):
             agent_ct = self._agent.client_type
             if sr.tool_calls:
-                model_parts = [tc.to_part() for tc in sr.tool_calls]
+                model_parts = []
+                for tc in sr.tool_calls:
+                    if not tc.thought_signature and sr.thought_signature:
+                        tc.thought_signature = sr.thought_signature
+                    model_parts.append(tc.to_part())
                 _items = sr.codex_reasoning_items if agent_ct == "CODEX" else None
                 if _items:
                     model_parts = _codex_reasoning_trace_parts(_items) + model_parts
@@ -3851,7 +3863,6 @@ class Agent:
                                     if candidates:
                                         parts = candidates[0].get('content', {}).get('parts', [])
                                         first_fc = True
-                                        last_thought_sig = None
                                         has_fc = False
                                         for part in parts:
                                             # Track thought signature (on first FC or last text part)
@@ -3861,13 +3872,13 @@ class Agent:
                                             fc_data = part.get('functionCall')
                                             if fc_data:
                                                 has_fc = True
-                                                thought_sig = part.get('thoughtSignature') if first_fc else None
+                                                thought_sig = part.get('thoughtSignature') or last_thought_sig
                                                 yield {
                                                     "type": "function_call",
                                                     "content": {
                                                         "name": fc_data.get('name', ''),
                                                         "args": fc_data.get('args', {}),
-                                                        "thought_signature": thought_sig
+                                                        "thought_signature": thought_sig if first_fc else None
                                                     }
                                                 }
                                                 first_fc = False
@@ -3886,8 +3897,8 @@ class Agent:
                                             grounding_meta = candidates[0].get('groundingMetadata')
                                             if grounding_meta:
                                                 yield {"type": "grounding_metadata", "content": grounding_meta}
-                                            # Emit thought signature for non-FC responses (recommended)
-                                            if not has_fc and last_thought_sig:
+                                            # Emit thought signature for reasoning continuity
+                                            if last_thought_sig:
                                                 yield {"type": "thought_signature", "content": last_thought_sig}
                                     else:
                                         error = data.get('error')
