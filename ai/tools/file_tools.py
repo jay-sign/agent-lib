@@ -83,11 +83,13 @@ class FileInfo:
     
     def _human_size(self) -> str:
         """Convert size to human readable format."""
+        sz = float(self.size)
         for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if self.size < 1024:
-                return f"{self.size:.1f} {unit}"
-            self.size /= 1024
-        return f"{self.size:.1f} PB"
+            if sz < 1024:
+                return f"{sz:.1f} {unit}"
+            sz /= 1024
+        return f"{sz:.1f} PB"
+
 
 
 # =============================================================================
