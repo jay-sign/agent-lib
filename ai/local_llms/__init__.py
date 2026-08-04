@@ -407,7 +407,7 @@ class LocalLLM:
     # ── Public API ─────────────────────────────────────────────────────────────
 
     def ask(self, prompt: str, max_tokens: int = 1024,
-            thinking: bool = False, temperature: float | None = None) -> Response:
+            thinking: bool = True, temperature: float | None = None) -> Response:
         """
         One-shot question. Stateless — does NOT affect chat history.
 
