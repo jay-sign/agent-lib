@@ -3831,6 +3831,7 @@ class Agent:
                         # Streaming JSON Parser using json.JSONDecoder.raw_decode
                         buffer = ""
                         decoder = json.JSONDecoder()
+                        last_thought_sig = None
 
                         async for chunk in response.content.iter_any():
                             chunk_str = chunk.decode('utf-8', errors='ignore')
