@@ -606,26 +606,33 @@ def browser_screenshot(full_page: bool = False) -> dict:
     """
     Capture a screenshot of the current page.
 
+    Saves the screenshot to a temp file and returns it as an attached image
+    so the model can actually see it (not just receive base64 text).
+
     Args:
         full_page: Capture the full scrollable page (default: viewport only)
 
     Returns:
-        Dict with base64-encoded PNG screenshot data
+        ToolResponse with the screenshot image attached
     """
+    import tempfile
+    from ai import ToolResponse
+
     async def _shot():
         if not _session.is_open:
             return {"error": "No browser session. Use browser_navigate first."}
 
         try:
             data = await _session._page.screenshot(full_page=full_page, type="png")
-            b64 = base64.b64encode(data).decode("utf-8")
-            return {
-                "success": True,
-                "format": "png",
-                "encoding": "base64",
-                "data": b64,
-                "size_bytes": len(data),
-            }
+
+            # Save to temp file so the Agent framework sends it as a real image
+            tmp = Path(tempfile.gettempdir()) / f"browser_screenshot_{int(time.time())}.png"
+            tmp.write_bytes(data)
+
+            return ToolResponse(
+                output=f"Screenshot captured ({len(data)} bytes). The image is attached below.",
+                files=[str(tmp)]
+            )
         except Exception as e:
             return {"error": str(e)}
 
