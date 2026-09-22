@@ -4145,81 +4145,79 @@ class Agent:
 
         # total which is too short for complex tasks. 10800s = 3 hours.
         _timeout = aiohttp.ClientTimeout(total=10800, sock_read=10800)
-        async with aiohttp.ClientSession(timeout=_timeout) as session:
-            async for chunk in self._generate_stream(session, prompt, self.credentials, files=files):
-                if isinstance(chunk, dict):
-                    kind = chunk.get("type")
-                    content = chunk.get("content", "")
+        try:
+            async with aiohttp.ClientSession(timeout=_timeout) as session:
+                try:
+                    async for chunk in self._generate_stream(session, prompt, self.credentials, files=files):
+                        if isinstance(chunk, dict):
+                            kind = chunk.get("type")
+                            content = chunk.get("content", "")
 
-                    if kind == "thought":
-                        # Simplification: Yield content immediately
+                            if kind == "thought":
+                                # Simplification: Yield content immediately
 
-                        # Buffer logic for topic detection
-                        thought_buffer += content
+                                # Buffer logic for topic detection
+                                thought_buffer += content
 
-                        topic = None
-                        # Check for completion
-                        match = heading_pattern.search(thought_buffer)
-                        if match:
-                            topic = match.group(1).strip()
-                            # Clear buffer up to end of match to avoid re-triggering
-                            thought_buffer = thought_buffer[match.end():]
+                                topic = None
+                                # Check for completion
+                                match = heading_pattern.search(thought_buffer)
+                                if match:
+                                    topic = match.group(1).strip()
+                                    # Clear buffer up to end of match to avoid re-triggering
+                                    thought_buffer = thought_buffer[match.end():]
+                                else:
+                                    # Prune buffer loosely
+                                    if len(thought_buffer) > 200:
+                                        # Keep last 50 chars to allow for split **
+                                        thought_buffer = thought_buffer[-50:]
+
+                                yield StreamChunk(thought=content, thought_topic=topic)
+
+                            elif kind == "function_call":
+                                # Handle tool call from stream
+                                fc_data = content  # content is a dict with name, args, thought_signature
+                                tc = ToolCall(
+                                    name=fc_data.get("name", ""),
+                                    args=fc_data.get("args", {}),
+                                )
+                                # Set thought signature internally
+                                tc.thought_signature = fc_data.get("thought_signature")
+                                yield StreamChunk(tool_call=tc)
+
+                            elif kind == "finish_reason":
+                                yield StreamChunk(finish_reason=content)
+
+                            elif kind == "grounding_metadata":
+                                # Parse grounding metadata from stream using helper
+                                gm = self._parse_grounding_metadata(content)
+                                yield StreamChunk(grounding_metadata=gm)
+
+                            elif kind == "thought_signature":
+                                # Yield thought signature for non-FC responses
+                                yield StreamChunk(thought_signature=content)
+
+                            elif kind == "codex_reasoning":
+                                # Codex encrypted reasoning item — store for trace replay on next turn
+                                yield StreamChunk(codex_reasoning=content)
+
+                            else:
+                                # Text
+                                if thought_buffer: thought_buffer = ""
+                                yield StreamChunk(text=content)
+
                         else:
-                            # Prune buffer loosely
-                            if len(thought_buffer) > 200:
-                                # Keep last 50 chars to allow for split **
-                                thought_buffer = thought_buffer[-50:]
-
-                        yield StreamChunk(thought=content, thought_topic=topic)
-
-                    elif kind == "function_call":
-                        # Handle tool call from stream
-                        fc_data = content  # content is a dict with name, args, thought_signature
-                        tc = ToolCall(
-                            name=fc_data.get("name", ""),
-                            args=fc_data.get("args", {}),
-                        )
-                        # Set thought signature internally
-                        tc.thought_signature = fc_data.get("thought_signature")
-                        yield StreamChunk(tool_call=tc)
-
-                    elif kind == "finish_reason":
-                        yield StreamChunk(finish_reason=content)
-
-                    elif kind == "grounding_metadata":
-                        # Parse grounding metadata from stream using helper
-                        gm = self._parse_grounding_metadata(content)
-                        yield StreamChunk(grounding_metadata=gm)
-
-                    elif kind == "thought_signature":
-                        # Yield thought signature for non-FC responses
-                        yield StreamChunk(thought_signature=content)
-
-                    elif kind == "codex_reasoning":
-                        # Codex encrypted reasoning item — store for trace replay on next turn
-                        yield StreamChunk(codex_reasoning=content)
-
-                    else:
-                        # Text
-                        if thought_buffer: thought_buffer = ""
-                        yield StreamChunk(text=content)
-
-                else:
-                    # Raw string/error
-                    yield StreamChunk(error=str(chunk))
+                            # Raw string/error
+                            yield StreamChunk(error=str(chunk))
+                except (GeneratorExit, asyncio.CancelledError):
+                    return
+        except (GeneratorExit, asyncio.CancelledError):
+            return
 
     def _sync_iterator(self, async_gen):
         """
         Helper to consume an async generator synchronously.
         """
-        # We need a fresh loop for this iterator to be consumed synchronously
-        # safely without conflicts if we are already in a loop?
-        # Actually, `asyncio.run` creates a new loop. We can't easily yield from it.
-        # The best way for a sync iterator is to run a loop in a separate thread OR
-        # just accept that we are blocking on each chunk.
-
-        # Simplified approach: Use a runner that steps the generator
-
         loop = asyncio.new_event_loop()
         try:
             while True:
@@ -4233,7 +4231,15 @@ class Agent:
                 except StopAsyncIteration:
                     break
         finally:
-            loop.close()
+            try:
+                if hasattr(async_gen, 'aclose'):
+                    loop.run_until_complete(async_gen.aclose())
+            except Exception:
+                pass
+            try:
+                loop.close()
+            except Exception:
+                pass
 
     def ask(self, prompt: str, files: list[str] = None, stream: bool = False,
             response_format: Any = None, auto_execute: bool = False) -> Response | StreamingResponse:
