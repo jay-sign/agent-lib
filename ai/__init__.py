@@ -4719,10 +4719,8 @@ class Agent:
 
         headers = {'Authorization': f'Bearer {creds.token}', 'Content-Type': 'application/json'}
         if self.client_type == 'ANTIGRAVITY':
-            headers["User-Agent"] = "antigravity/1.15.8 windows/amd64"
-            if self.model == 'gemini-3-flash':
-                headers["User-Agent"] = "Antigravity"
-
+            headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36"
+            
         try:
             if creds.expired:
                 self._ensure_active_token(creds)
