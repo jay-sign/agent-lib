@@ -1,11 +1,8 @@
-"""
-Context Management for Agents.
+"""High-threshold context management for Agent conversations and tool outputs.
 
-Provides intelligent context window management:
-- Content compression (summarize, truncate, map-reduce)
-- History management (trim, compress)
-- Token estimation
-- Caching and statistics
+Compression is an emergency safeguard, not a normal request path:
+- Session history is considered only after 100,000 estimated tokens by default.
+- Tool output is considered only after 500,000 characters by default.
 """
 
 from __future__ import annotations
@@ -14,73 +11,60 @@ import hashlib
 import json
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from . import Agent
 
 
-# =============================================================================
-# Constants
-# =============================================================================
-
-TOKEN_LIMITS = {
-    "gemini-3-flash": 1_000_000,
-    "gemini-3-pro-high": 1_000_000,
-    "gemini-2.5-flash": 1_000_000,
-}
-
 DEFAULT_SUMMARY_PROMPT = """Extract information relevant to the query.
 
 QUERY: {query}
 
 RULES:
-- Preserve ALL facts, numbers, URLs, code, configurations
-- Keep names, dates, technical identifiers
-- Aim for 30-50% of original length
-- Use structured format when helpful
+- Preserve facts, numbers, URLs, code, configurations, and identifiers.
+- Preserve decisions, constraints, and unresolved work.
+- Use a compact structure when it improves retrieval.
+- Do not invent information.
+- Keep the answer at or below {max_chars} characters.
 
 CONTENT:
 {content}
 
-EXTRACTION:"""
+COMPACT SUMMARY:"""
 
-HISTORY_SUMMARY_PROMPT = """Summarize this conversation history concisely but thoroughly.
+HISTORY_SUMMARY_PROMPT = """Summarize this conversation history for continuation.
 
-PRESERVE THESE CRITICAL DETAILS:
-- User's name and any personal identifiers mentioned
-- Key decisions, preferences, or instructions given
-- Code snippets, configurations, or technical details discussed  
-- Current task context and what was accomplished
-- Any files, paths, or resources mentioned
+Preserve:
+- user instructions, preferences, and decisions;
+- completed and outstanding work;
+- code, configurations, file paths, URLs, and identifiers;
+- important tool results and their implications.
 
 CONVERSATION:
 {history}
 
-Provide a detailed summary (aim for 30-50% of original). Start with key context, then chronological highlights:"""
+Write a compact but complete continuation summary."""
 
-
-# =============================================================================
-# Data Classes
-# =============================================================================
 
 @dataclass
 class CompressionResult:
-    """Result of a compression operation."""
+    """A compression attempt and its observable outcome."""
+
     content: str
     original_size: int
     compressed_size: int
     strategy_used: str
     from_cache: bool = False
     error: str | None = None
-    
+
     @property
     def reduction_percent(self) -> float:
-        if self.original_size == 0:
+        if not self.original_size:
             return 0.0
-        return ((self.original_size - self.compressed_size) / self.original_size) * 100
-    
+        return (self.original_size - self.compressed_size) / self.original_size * 100
+
     @property
     def success(self) -> bool:
         return self.error is None
@@ -88,617 +72,442 @@ class CompressionResult:
 
 @dataclass
 class CompressionStats:
-    """Statistics for compression operations."""
     total_compressions: int = 0
     total_original_chars: int = 0
     total_compressed_chars: int = 0
     cache_hits: int = 0
     failures: int = 0
-    
+
     @property
     def total_saved_chars(self) -> int:
         return self.total_original_chars - self.total_compressed_chars
-    
+
     @property
     def average_reduction(self) -> float:
-        if self.total_original_chars == 0:
+        if not self.total_original_chars:
             return 0.0
-        return (self.total_saved_chars / self.total_original_chars) * 100
-    
-    def record(self, result: CompressionResult):
+        return self.total_saved_chars / self.total_original_chars * 100
+
+    def record(self, result: CompressionResult) -> None:
         self.total_compressions += 1
         self.total_original_chars += result.original_size
         self.total_compressed_chars += result.compressed_size
-        if result.from_cache:
-            self.cache_hits += 1
-        if not result.success:
-            self.failures += 1
+        self.cache_hits += int(result.from_cache)
+        self.failures += int(not result.success)
 
-
-# =============================================================================
-# LRU Cache
-# =============================================================================
 
 class LRUCache:
-    """Simple LRU cache for compression results."""
-    
+    """Small in-memory cache keyed by the complete input, query, and strategy."""
+
     def __init__(self, max_size: int = 100):
         self.max_size = max_size
         self._cache: OrderedDict[str, str] = OrderedDict()
-    
-    def _make_key(self, content: str, query: str, strategy: str) -> str:
-        """Create cache key from content hash + query + strategy."""
-        content_hash = hashlib.md5(content.encode()[:10000]).hexdigest()[:16]
-        query_hash = hashlib.md5(query.encode()).hexdigest()[:8]
-        return f"{strategy}:{content_hash}:{query_hash}"
-    
+
+    @staticmethod
+    def _make_key(content: str, query: str, strategy: str) -> str:
+        digest = hashlib.sha256()
+        digest.update(strategy.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(query.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(content.encode("utf-8"))
+        return digest.hexdigest()
+
     def get(self, content: str, query: str, strategy: str) -> str | None:
         key = self._make_key(content, query, strategy)
-        if key in self._cache:
+        value = self._cache.get(key)
+        if value is not None:
             self._cache.move_to_end(key)
-            return self._cache[key]
-        return None
-    
-    def set(self, content: str, query: str, strategy: str, result: str):
+        return value
+
+    def set(self, content: str, query: str, strategy: str, value: str) -> None:
         key = self._make_key(content, query, strategy)
-        self._cache[key] = result
+        self._cache[key] = value
         self._cache.move_to_end(key)
         while len(self._cache) > self.max_size:
             self._cache.popitem(last=False)
-    
-    def clear(self):
+
+    def clear(self) -> None:
         self._cache.clear()
 
 
-# =============================================================================
-# Compression Strategies
-# =============================================================================
+@dataclass
+class StrategyResult:
+    content: str
+    strategy_used: str
+    error: str | None = None
+
 
 class CompressionStrategy(ABC):
-    """Base class for compression strategies."""
-    
-    name: str = "base"
-    
+    name = "base"
+
     @abstractmethod
     def compress(
-        self,
-        content: str,
-        query: str,
-        agent: Agent | None,
-        config: ContextManager
-    ) -> str:
-        """Compress content. Returns compressed string."""
-        pass
+        self, content: str, query: str, agent: Agent | None, config: ContextManager
+    ) -> StrategyResult:
+        """Return a best-effort compressed representation."""
 
 
 class TruncateStrategy(CompressionStrategy):
-    """
-    Fast truncation preserving start and end.
-    
-    Keeps 70% from beginning, 20% from end.
-    Always succeeds - no LLM required.
-    """
-    
+    """A deterministic, ASCII-only truncation strategy with a hard size bound."""
+
     name = "truncate"
-    
+    _MARKER = "\n[...truncated...]\n"
+
     def compress(
-        self,
-        content: str,
-        query: str,
-        agent: Agent | None,
-        config: ContextManager
-    ) -> str:
-        limit = config.tools.max_chars
-        head_size = int(limit * 0.70)
-        tail_size = int(limit * 0.20)
-        
-        head = content[:head_size]
-        tail = content[-tail_size:] if tail_size > 0 else ""
-        omitted = len(content) - len(head) - len(tail)
-        
-        separator = (
-            "\n\n" +
-            "─" * 50 + "\n" +
-            f"[{omitted:,} characters omitted]\n" +
-            "─" * 50 +
-            "\n\n"
+        self, content: str, query: str, agent: Agent | None, config: ContextManager
+    ) -> StrategyResult:
+        limit = max(0, int(config.tools.max_chars))
+        if len(content) <= limit:
+            return StrategyResult(content, self.name)
+        if limit == 0:
+            return StrategyResult("", self.name)
+        if limit <= len(self._MARKER):
+            return StrategyResult(content[:limit], self.name)
+
+        remaining = limit - len(self._MARKER)
+        head_size = (remaining * 7) // 10
+        tail_size = remaining - head_size
+        return StrategyResult(
+            content[:head_size] + self._MARKER + content[-tail_size:],
+            self.name,
         )
-        
-        return head + separator + tail
+
+
+def _make_summarizer(agent: Agent) -> Agent:
+    """Clone the active agent so model, provider, and credentials stay aligned."""
+    summarizer = agent.copy()
+    summarizer.system_prompt = (
+        "You are a precise context compressor. Preserve important facts, decisions, "
+        "identifiers, code, paths, URLs, and unresolved work. Do not invent details."
+    )
+    summarizer._api_tools = []
+    summarizer.tools.clear()
+    summarizer.response_format = None
+    summarizer.context.enabled = False  # never recursively compress a summary request
+    return summarizer
 
 
 class SummarizeStrategy(CompressionStrategy):
-    """
-    LLM-based intelligent summarization.
-    
-    Uses gemini-3-flash for fast, context-aware extraction.
-    Falls back to truncation on failure.
-    """
-    
+    """Provider-backed summarization using the active agent's selected model."""
+
     name = "summarize"
-    
+
     def compress(
-        self,
-        content: str,
-        query: str,
-        agent: Agent | None,
-        config: ContextManager
-    ) -> str:
+        self, content: str, query: str, agent: Agent | None, config: ContextManager
+    ) -> StrategyResult:
         if agent is None:
-            return TruncateStrategy().compress(content, query, agent, config)
-        
+            fallback = TruncateStrategy().compress(content, query, None, config)
+            return StrategyResult(fallback.content, "truncate_fallback")
+
         prompt = config.tools.prompt.format(
-            query=query or "Extract key information",
-            content=content[:800_000]
+            query=query or "Preserve the important information",
+            max_chars=config.tools.max_chars,
+            content=content,
         )
-        
         try:
-            summarizer = self._create_summarizer(agent)
-            result = summarizer.ask(prompt)
-            
-            if result.ok and result.text and len(result.text) > 100:
-                header = (
-                    f"[Summarized: {len(content):,} → {len(result.text):,} chars "
-                    f"({self._calc_reduction(len(content), len(result.text)):.0f}% reduction)]\n\n"
-                )
-                return header + result.text
-            
-        except Exception as e:
+            result = _make_summarizer(agent).ask(prompt)
+            summary = getattr(result, "text", None)
+            if not getattr(result, "ok", False) or not isinstance(summary, str) or not summary.strip():
+                raise RuntimeError(getattr(result, "error", "summary request returned no usable text"))
+            if len(summary) >= len(content):
+                raise RuntimeError("summary was not smaller than the source")
+            return StrategyResult(summary.strip(), self.name)
+        except Exception as exc:
             if config.on_error:
-                config.on_error(f"Summarization failed: {e}")
-        
-        # Fallback to truncation
-        return TruncateStrategy().compress(content, query, agent, config)
-    
-    def _create_summarizer(self, agent: Agent) -> Agent:
-        """Create a lightweight agent for summarization."""
-        summarizer = agent.__class__(
-            model="gemini-3-flash",
-            client_type=agent.client_type
-        )
-        summarizer.system_prompt = (
-            "You extract and preserve information. Be thorough and detailed. "
-            "Never omit important facts, numbers, or technical details."
-        )
-        summarizer._api_tools = []
-        return summarizer
-    
-    def _calc_reduction(self, original: int, compressed: int) -> float:
-        return ((original - compressed) / original) * 100 if original > 0 else 0
+                config.on_error(f"Tool-output summarization failed: {exc}")
+            fallback = TruncateStrategy().compress(content, query, agent, config)
+            return StrategyResult(fallback.content, "truncate_fallback", str(exc))
 
 
 class MapReduceStrategy(CompressionStrategy):
-    """
-    Chunk-based summarization for very large content.
-    
-    Splits into chunks, summarizes each, combines results.
-    Best for content > 500K characters.
-    """
-    
+    """Chunked summarization for exceptionally large outputs."""
+
     name = "map_reduce"
     CHUNK_SIZE = 150_000
-    
+
     def compress(
-        self,
-        content: str,
-        query: str,
-        agent: Agent | None,
-        config: ContextManager
-    ) -> str:
+        self, content: str, query: str, agent: Agent | None, config: ContextManager
+    ) -> StrategyResult:
         if agent is None:
-            return TruncateStrategy().compress(content, query, agent, config)
-        
-        chunks = self._split_chunks(content)
-        
-        # For small number of chunks, use direct summarization
+            fallback = TruncateStrategy().compress(content, query, None, config)
+            return StrategyResult(fallback.content, "truncate_fallback")
+
+        chunks = [
+            content[index:index + self.CHUNK_SIZE]
+            for index in range(0, len(content), self.CHUNK_SIZE)
+        ]
         if len(chunks) <= 2:
             return SummarizeStrategy().compress(content, query, agent, config)
-        
-        # Map: summarize each chunk
-        summaries = []
-        for i, chunk in enumerate(chunks, 1):
-            summary = self._summarize_chunk(chunk, i, len(chunks), agent)
-            summaries.append(f"### Section {i}/{len(chunks)}\n{summary}")
-        
-        combined = "\n\n".join(summaries)
-        
-        # Reduce: if still too large, summarize again
-        if len(combined) > config.tools.max_chars:
-            return SummarizeStrategy().compress(combined, query, agent, config)
-        
-        header = (
-            f"[Map-Reduce: {len(content):,} chars → {len(chunks)} chunks → "
-            f"{len(combined):,} chars]\n\n"
-        )
-        return header + combined
-    
-    def _split_chunks(self, content: str) -> list[str]:
-        return [
-            content[i:i + self.CHUNK_SIZE]
-            for i in range(0, len(content), self.CHUNK_SIZE)
-        ]
-    
-    def _summarize_chunk(
-        self,
-        chunk: str,
-        num: int,
-        total: int,
-        agent: Agent
-    ) -> str:
-        prompt = (
-            f"Extract key information from section {num}/{total}. "
-            f"Keep all facts and details:\n\n{chunk[:200_000]}"
-        )
-        try:
-            summarizer = agent.__class__(
-                model="gemini-3-flash",
-                client_type=agent.client_type
+
+        summaries: list[str] = []
+        errors: list[str] = []
+        for index, chunk in enumerate(chunks, start=1):
+            prompt = (
+                f"Summarize section {index}/{len(chunks)}. Preserve facts, code, "
+                f"identifiers, and unresolved work.\n\n{chunk}"
             )
-            summarizer._api_tools = []
-            result = summarizer.ask(prompt)
-            if result.ok and result.text:
-                return result.text
-        except:
-            pass
-        return chunk[:5000] + "\n[...truncated...]"
+            try:
+                result = _make_summarizer(agent).ask(prompt)
+                summary = getattr(result, "text", None)
+                if not getattr(result, "ok", False) or not isinstance(summary, str) or not summary.strip():
+                    raise RuntimeError(getattr(result, "error", "section summary returned no usable text"))
+                summaries.append(f"Section {index}/{len(chunks)}:\n{summary.strip()}")
+            except Exception as exc:
+                errors.append(str(exc))
+                fallback = TruncateStrategy().compress(chunk, query, agent, config)
+                summaries.append(f"Section {index}/{len(chunks)}:\n{fallback.content}")
 
+        combined = "\n\n".join(summaries)
+        if len(combined) >= len(content):
+            fallback = TruncateStrategy().compress(content, query, agent, config)
+            return StrategyResult(fallback.content, "truncate_fallback", "; ".join(errors) or None)
 
-# =============================================================================
-# Config Classes
-# =============================================================================
+        if len(combined) > config.tools.max_chars:
+            reduced = SummarizeStrategy().compress(combined, query, agent, config)
+            return StrategyResult(reduced.content, f"map_reduce/{reduced.strategy_used}", reduced.error)
+        return StrategyResult(combined, self.name, "; ".join(errors) or None)
+
 
 class HistoryConfig:
-    """Configuration for history compression."""
-    
-    def __init__(self):
-        self.max_tokens: int = 100_000      # Auto-compress at ~100K tokens
-        self.keep_recent: int = 10          # Always keep last N messages
-        self.max_turns: int | None = None   # Max turns to keep (None = unlimited)
+    def __init__(self) -> None:
+        self.max_tokens: int | None = 100_000
+        self.keep_recent: int = 10
+        self.max_turns: int | None = None
         self.prompt: str = HISTORY_SUMMARY_PROMPT
 
 
 class ToolsConfig:
-    """Configuration for tool response compression."""
-    
-    def __init__(self):
-        self.max_chars: int = 500_000       # Trigger compression at this size
-        self.strategy: str = "summarize"    # "truncate" | "summarize" | "map_reduce"
+    def __init__(self) -> None:
+        self.max_chars: int = 500_000
+        self.strategy: str = "summarize"
         self.prompt: str = DEFAULT_SUMMARY_PROMPT
 
 
-# =============================================================================
-# Main Context Manager
-# =============================================================================
-
 class ContextManager:
-    """
-    Intelligent context window management for Agents.
-    
-    Features:
-    - Content compression with multiple strategies
-    - History compression with smart summarization
-    - Caching to avoid redundant work
-    - Statistics tracking
-    - Callbacks for observability
-    
-    Usage:
-        # Access via agent.context
-        agent.context.history.max_tokens = 100_000
-        agent.context.history.keep_recent = 10
-        
-        agent.context.tools.max_chars = 500_000
-        agent.context.tools.strategy = "summarize"
-        
-        # Callbacks
-        agent.context.on_compress = lambda r: print(f"Saved {r.reduction_percent:.0f}%")
-        
-        # Stats
-        print(f"Total saved: {agent.context.stats.total_saved_chars:,} chars")
-    """
-    
+    """Compress exceptionally large context while keeping normal calls untouched."""
+
     STRATEGIES: dict[str, type[CompressionStrategy]] = {
         "truncate": TruncateStrategy,
         "summarize": SummarizeStrategy,
         "map_reduce": MapReduceStrategy,
     }
-    
-    def __init__(self):
-        # Nested configs
-        self.history: HistoryConfig = HistoryConfig()
-        self.tools: ToolsConfig = ToolsConfig()
-        
-        # Global settings
-        self.enabled: bool = True
-        self.cache_enabled: bool = True
-        self._cache: LRUCache = LRUCache(max_size=100)
-        
-        # Callbacks
+
+    def __init__(self) -> None:
+        self.history = HistoryConfig()
+        self.tools = ToolsConfig()
+        self.enabled = True
+        self.cache_enabled = True
+        self._cache = LRUCache(max_size=100)
         self.on_compress: Callable[[CompressionResult], None] | None = None
         self.on_error: Callable[[str], None] | None = None
-        
-        # Statistics
-        self.stats: CompressionStats = CompressionStats()
-    
-    # -------------------------------------------------------------------------
-    # Content Compression
-    # -------------------------------------------------------------------------
-    
+        self.stats = CompressionStats()
+
     def should_compress(self, content: str) -> bool:
-        """Check if content exceeds limit."""
         return self.enabled and len(content) > self.tools.max_chars
-    
+
     def compress(
-        self,
-        content: str,
-        query: str = "",
-        agent: Agent = None
+        self, content: str, query: str = "", agent: Agent | None = None
     ) -> CompressionResult:
-        """
-        Compress content using configured strategy.
-        
-        Args:
-            content: Content to compress
-            query: User's query for context-aware compression
-            agent: Agent for LLM-based compression
-            
-        Returns:
-            CompressionResult with compressed content and metadata
-        """
         original_size = len(content)
-        
         if not self.should_compress(content):
-            return CompressionResult(
-                content=content,
-                original_size=original_size,
-                compressed_size=original_size,
-                strategy_used="none"
-            )
-        
-        # Check cache
+            return CompressionResult(content, original_size, original_size, "none")
+
         if self.cache_enabled:
             cached = self._cache.get(content, query, self.tools.strategy)
             if cached is not None:
                 result = CompressionResult(
-                    content=cached,
-                    original_size=original_size,
-                    compressed_size=len(cached),
-                    strategy_used=self.tools.strategy,
-                    from_cache=True
+                    cached, original_size, len(cached), self.tools.strategy, from_cache=True
                 )
-                self.stats.record(result)
-                if self.on_compress:
-                    self.on_compress(result)
+                self._record(result)
                 return result
-        
-        # Get strategy
-        strategy_class = self.STRATEGIES.get(self.tools.strategy, TruncateStrategy)
-        strategy = strategy_class()
-        
-        # Compress
+
         try:
-            compressed = strategy.compress(content, query, agent, self)
-            result = CompressionResult(
-                content=compressed,
-                original_size=original_size,
-                compressed_size=len(compressed),
-                strategy_used=strategy.name
-            )
-            
-            # Cache result
-            if self.cache_enabled:
-                self._cache.set(content, query, self.tools.strategy, compressed)
-                
-        except Exception as e:
-            # Ultimate fallback
-            compressed = content[:self.tools.max_chars] + "\n[...truncated due to error...]"
-            result = CompressionResult(
-                content=compressed,
-                original_size=original_size,
-                compressed_size=len(compressed),
-                strategy_used="error_fallback",
-                error=str(e)
-            )
-        
-        # Record stats and callback
-        self.stats.record(result)
-        if self.on_compress:
-            self.on_compress(result)
-        
+            strategy = self.STRATEGIES.get(self.tools.strategy, TruncateStrategy)()
+            outcome = strategy.compress(content, query, agent, self)
+            compressed = outcome.content
+            strategy_used = outcome.strategy_used
+            error = outcome.error
+        except Exception as exc:
+            fallback = TruncateStrategy().compress(content, query, agent, self)
+            compressed = fallback.content
+            strategy_used = "truncate_fallback"
+            error = str(exc)
+            if self.on_error:
+                self.on_error(f"Compression failed: {exc}")
+
+        # Compression is only useful when it shrinks content. Enforce the configured
+        # hard bound even if a provider returns an oversized summary.
+        if len(compressed) >= original_size or len(compressed) > self.tools.max_chars:
+            fallback = TruncateStrategy().compress(content, query, agent, self)
+            compressed = fallback.content
+            strategy_used = "truncate_fallback"
+            error = error or "strategy result exceeded the compression bound"
+
+        result = CompressionResult(
+            compressed, original_size, len(compressed), strategy_used, error=error
+        )
+        if self.cache_enabled:
+            self._cache.set(content, query, self.tools.strategy, compressed)
+        self._record(result)
         return result
-    
+
     def compress_output(
-        self,
-        output: Any,
-        query: str = "",
-        agent: Agent = None
+        self, output: Any, query: str = "", agent: Agent | None = None
     ) -> tuple[Any, bool]:
-        """
-        Compress any output type.
-        
-        Returns:
-            Tuple of (output, was_compressed)
-        """
-        # Serialize to string
         if isinstance(output, str):
             content = output
-        elif isinstance(output, dict):
-            content = json.dumps(output, ensure_ascii=False, indent=2)
+        elif isinstance(output, (dict, list)):
+            content = json.dumps(output, ensure_ascii=False, indent=2, default=str)
         else:
             content = str(output)
-        
+
         if not self.should_compress(content):
             return output, False
-        
-        result = self.compress(content, query, agent)
-        return result.content, True
-    
-    # -------------------------------------------------------------------------
-    # History Management
-    # -------------------------------------------------------------------------
-    
+        return self.compress(content, query, agent).content, True
+
     def should_compress_history(self, history: list[dict]) -> bool:
-        """
-        Check if history needs compression based on token count.
-        
-        Returns True if history exceeds max_history_tokens.
-        """
         if not self.enabled or self.history.max_tokens is None:
             return False
+        if self._has_incomplete_tool_exchange(history):
+            return False
         return self.estimate_history_tokens(history) > self.history.max_tokens
-    
-    def trim_history(
-        self,
-        history: list[dict],
-        keep_recent: int = None
-    ) -> list[dict]:
-        """
-        Trim history to most recent N turns.
-        
-        Args:
-            history: Full conversation history
-            keep_recent: Override for max_history_turns
-            
-        Returns:
-            Trimmed history (most recent messages)
-        """
-        max_turns = keep_recent or self.history.max_turns
+
+    def prepare_history(self, history: list[dict], agent: Agent | None = None) -> list[dict]:
+        """Apply the optional turn cap, then high-threshold compression safely."""
+        # Never trim or summarize an in-flight model tool call.
+        if self._has_incomplete_tool_exchange(history):
+            return history
+        prepared = self.trim_history(history)
+        if self.should_compress_history(prepared):
+            return self.compress_history(prepared, agent=agent)
+        return prepared
+
+    def trim_history(self, history: list[dict], keep_recent: int | None = None) -> list[dict]:
+        max_turns = self.history.max_turns if keep_recent is None else keep_recent
         if max_turns is None or len(history) <= max_turns:
             return history
-        return history[-max_turns:]
-    
+        return history[-max(1, max_turns):]
+
     def compress_history(
         self,
         history: list[dict],
-        agent: Agent = None,
-        keep_recent: int = None
+        agent: Agent | None = None,
+        keep_recent: int | None = None,
     ) -> list[dict]:
-        """
-        Compress older history, keeping recent messages intact.
-        
-        Uses HISTORY_SUMMARY_PROMPT to preserve key context while
-        reducing token count.
-        
-        Args:
-            history: Full conversation history
-            agent: Agent for summarization
-            keep_recent: Number of recent messages to preserve (default: self.history.keep_recent)
-            
-        Returns:
-            Compressed history with summary of older messages
-        """
-        keep = keep_recent or self.history.keep_recent
-        
+        if self._has_incomplete_tool_exchange(history):
+            return history
+
+        keep = max(1, self.history.keep_recent if keep_recent is None else keep_recent)
         if len(history) <= keep:
             return history
-        
-        recent = history[-keep:]
-        older = history[:-keep]
-        
-        # Convert older messages to readable text
+
+        split = len(history) - keep
+        # Do not retain a tool response without the model call it answers.
+        while split > 0 and self._is_tool_response(history[split]):
+            split -= 1
+        if split == 0:
+            return history
+
+        older, recent = history[:split], history[split:]
         older_text = self._history_to_text(older)
-        
-        # Use history-specific prompt for summarization
         prompt = self.history.prompt.format(history=older_text)
-        
+        summary: str
+        strategy_used = "history_truncate"
+        error: str | None = None
+
         if agent is not None:
             try:
-                summarizer = agent.__class__(
-                    model="gemini-3-flash",
-                    client_type=agent.client_type
-                )
-                summarizer._api_tools = []
-                result = summarizer.ask(prompt)
-                
-                if result.ok and result.text:
-                    summary = result.text
-                else:
-                    # Fallback: discard oldest messages until under limit
-                    summary = self._fallback_discard_oldest(older)
-            except Exception as e:
+                result = _make_summarizer(agent).ask(prompt)
+                candidate = getattr(result, "text", None)
+                if not getattr(result, "ok", False) or not isinstance(candidate, str) or not candidate.strip():
+                    raise RuntimeError(getattr(result, "error", "history summary returned no usable text"))
+                if len(candidate) >= len(older_text):
+                    raise RuntimeError("history summary was not smaller than the source")
+                summary = candidate.strip()
+                strategy_used = "history_summarize"
+            except Exception as exc:
+                error = str(exc)
                 if self.on_error:
-                    self.on_error(f"History compression failed: {e}")
-                summary = self._fallback_discard_oldest(older)
+                    self.on_error(f"History compression failed: {exc}")
+                summary = self._fallback_history(older)
         else:
-            # No agent, discard oldest messages
-            summary = self._fallback_discard_oldest(older)
-        
-        summary_msg = {
+            summary = self._fallback_history(older)
+
+        summary_message = {
             "role": "user",
             "parts": [{
-                "text": f"[Previous conversation summary - {len(older)} messages compressed]\n\n{summary}"
-            }]
+                "text": f"[Previous conversation summary: {len(older)} messages compacted]\n\n{summary}"
+            }],
         }
-        
-        # Record stats for history compression
-        compression_result = CompressionResult(
-            content=summary,
-            original_size=len(older_text),
-            compressed_size=len(summary),
-            strategy_used="history_summarize" if agent else "history_truncate"
+        result = CompressionResult(
+            summary, len(older_text), len(summary), strategy_used, error=error
         )
-        self.stats.record(compression_result)
-        if self.on_compress:
-            self.on_compress(compression_result)
-        
-        return [summary_msg] + recent
-    
+        self._record(result)
+        return [summary_message, *recent]
+
+    @staticmethod
+    def _is_tool_response(message: dict) -> bool:
+        return any("functionResponse" in part for part in message.get("parts", []))
+
+    @staticmethod
+    def _is_tool_call(message: dict) -> bool:
+        return any("functionCall" in part for part in message.get("parts", []))
+
+    def _has_incomplete_tool_exchange(self, history: list[dict]) -> bool:
+        for message in reversed(history):
+            if self._is_tool_response(message):
+                return False
+            if self._is_tool_call(message):
+                return True
+        return False
+
     def _history_to_text(self, history: list[dict]) -> str:
-        """Convert history to readable text format."""
-        lines = []
-        for msg in history:
-            role = msg.get("role", "?").upper()
-            for part in msg.get("parts", []):
+        lines: list[str] = []
+        for message in history:
+            role = message.get("role", "?").upper()
+            for part in message.get("parts", []):
                 if "text" in part:
-                    text = part["text"]
-                    # Truncate very long individual messages
-                    if len(text) > 3000:
-                        text = text[:3000] + "...[truncated]"
+                    text = str(part["text"])
+                    if len(text) > 3_000:
+                        text = text[:3_000] + "\n[...message truncated...]"
                     lines.append(f"{role}: {text}")
+                elif "functionCall" in part:
+                    call = part["functionCall"]
+                    lines.append(f"{role} TOOL CALL: {call.get('name', 'unknown')}({json.dumps(call.get('args', {}), default=str)})")
+                elif "functionResponse" in part:
+                    response = part["functionResponse"]
+                    lines.append(f"{role} TOOL RESULT: {response.get('name', 'unknown')}({json.dumps(response.get('response', {}), default=str)})")
         return "\n\n".join(lines)
-    
-    def _fallback_discard_oldest(self, messages: list[dict]) -> str:
-        """
-        Fallback: discard oldest messages until under char limit.
-        
-        Keeps complete messages (no mid-sentence cuts).
-        Preserves more recent messages since they're more relevant.
-        """
+
+    def _fallback_history(self, messages: list[dict]) -> str:
+        # Keep the newest complete messages that fit under the tool-output ceiling.
         max_chars = self.tools.max_chars
-        
-        # Start with all messages, drop oldest until under limit
         kept = list(messages)
         while kept:
             text = self._history_to_text(kept)
             if len(text) <= max_chars:
                 discarded = len(messages) - len(kept)
-                if discarded > 0:
-                    return f"[{discarded} oldest messages discarded]\n\n{text}"
-                return text
-            # Drop oldest message
-            kept = kept[1:]
-        
-        return "[All messages discarded - content too large]"
-    
-    # -------------------------------------------------------------------------
-    # Token Estimation
-    # -------------------------------------------------------------------------
-    
-    def estimate_tokens(self, text: str) -> int:
-        """Estimate tokens (~4 chars per token for English)."""
-        return len(text) // 4
-    
+                prefix = f"[{discarded} oldest messages omitted]\n\n" if discarded else ""
+                return prefix + text
+            kept.pop(0)
+        return "[Older conversation omitted because it exceeded the configured context budget.]"
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        """Conservative, provider-neutral estimate for thresholding only."""
+        return max(1, len(text) // 4) if text else 0
+
     def estimate_history_tokens(self, history: list[dict]) -> int:
-        """Estimate total tokens in history."""
-        return sum(self.estimate_tokens(json.dumps(m)) for m in history)
-    
-    # -------------------------------------------------------------------------
-    # Utilities
-    # -------------------------------------------------------------------------
-    
-    def clear_cache(self):
-        """Clear the compression cache."""
+        return self.estimate_tokens(json.dumps(history, ensure_ascii=False, default=str))
+
+    def _record(self, result: CompressionResult) -> None:
+        self.stats.record(result)
+        if self.on_compress:
+            self.on_compress(result)
+
+    def clear_cache(self) -> None:
         self._cache.clear()
-    
-    def reset_stats(self):
-        """Reset statistics."""
+
+    def reset_stats(self) -> None:
         self.stats = CompressionStats()

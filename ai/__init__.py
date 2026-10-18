@@ -1451,13 +1451,8 @@ class AgentSession:
         Returns:
             Response or StreamingResponse
         """
-        # Auto-compress history if it exceeds token limit
-        context = self._agent.context
-        if context.should_compress_history(self.history):
-            self.history = context.compress_history(
-                self.history,
-                agent=self._agent
-            )
+        # Apply the optional turn cap and high-threshold compression before adding a turn.
+        self.history = self._agent.context.prepare_history(self.history, agent=self._agent)
 
         # Build user message parts
         parts = [{"text": prompt}]
