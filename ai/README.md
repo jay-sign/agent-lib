@@ -207,11 +207,11 @@ You can supply reference images via `files` to request a transformation. Support
 
 ## Prompts, copies, and parallel work
 
-Store reusable system prompts as `.txt` files in `prompts_dir` (default: `prompts/`). Braced placeholders are populated by keyword arguments.
+Store reusable system prompts as `.md` or `.txt` files in `prompts_dir` (default: `prompts/`). Braced placeholders are populated by keyword arguments.
 
 ```python
-# prompts/reviewer.txt: You are a concise {language} code reviewer.
-reviewer = agent("reviewer.txt", language="Python")
+# prompts/reviewer.md (or reviewer.txt): You are a concise {language} code reviewer.
+reviewer = agent("reviewer.md", language="Python")
 response = reviewer.ask("Review this function: ...")
 ```
 
@@ -269,7 +269,7 @@ agent.context.on_compress = lambda result: print(
 | Files | `files=["path-or-url"]` |
 | Images (Antigravity) | `generate_image(prompt, files=None, aspect_ratio="1:1", image_size="4K")` |
 | Parallel work | `batch(prompts)` or `Agent.parallel([agent.task(...)])` |
-| Prompt templates | `with_context("name.txt", **variables)` or `agent("name.txt", **variables)` |
+| Prompt templates | `with_context("name.md", **variables)` or `agent("name.md", **variables)` (supports `.md` and `.txt`) |
 | Observability | `show_available_models()`, `show_usage()` |
 
 ### Response fields

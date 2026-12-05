@@ -1172,10 +1172,10 @@ class ToolKit:
         return ""
 
     def _compress_if_needed(
-        self,
-        response: ToolResponse,
-        query: str,
-        agent: Agent
+            self,
+            response: ToolResponse,
+            query: str,
+            agent: Agent
     ) -> ToolResponse:
         """Compress tool response if it exceeds the size limit."""
         output, was_compressed = self._agent.context.compress_output(
@@ -1190,10 +1190,10 @@ class ToolKit:
     # -------------------------------------------------------------------------
 
     def respond(
-        self,
-        results: ToolResponse | list[ToolResponse],
-        *,
-        context: Response | StreamingResponse
+            self,
+            results: ToolResponse | list[ToolResponse],
+            *,
+            context: Response | StreamingResponse
     ) -> Response | StreamingResponse:
         """
         Send tool responses back to the model to continue the conversation.
@@ -1257,9 +1257,9 @@ class ToolKit:
             return self._respond_blocking(trace, agent)
 
     def _respond_stream(
-        self,
-        trace: list[dict[str, Any]],
-        agent: Agent
+            self,
+            trace: list[dict[str, Any]],
+            agent: Agent
     ) -> StreamingResponse:
         """Internal: Create streaming response continuation."""
         iterator = agent._sync_iterator(agent._iterate_generator(trace))
@@ -1291,11 +1291,12 @@ class ToolKit:
         return StreamingResponse(iterator, on_complete=on_complete, agent=agent, trace=trace)
 
     def _respond_blocking(
-        self,
-        trace: list[dict[str, Any]],
-        agent: Agent
+            self,
+            trace: list[dict[str, Any]],
+            agent: Agent
     ) -> Response:
         """Internal: Create blocking response continuation."""
+
         async def run():
             async with aiohttp.ClientSession() as sess:
                 return await agent._generate(sess, 0, trace, agent.credentials)
@@ -1451,13 +1452,8 @@ class AgentSession:
         Returns:
             Response or StreamingResponse
         """
-        # Auto-compress history if it exceeds token limit
-        context = self._agent.context
-        if context.should_compress_history(self.history):
-            self.history = context.compress_history(
-                self.history,
-                agent=self._agent
-            )
+        # Apply the optional turn cap and high-threshold compression before adding a turn.
+        self.history = self._agent.context.prepare_history(self.history, agent=self._agent)
 
         # Build user message parts
         parts = [{"text": prompt}]
@@ -1673,7 +1669,7 @@ class Agent:
         #         "  - CODEX"
         #     )
 
-        self.name: str | None = None # Auto-set by with_context() (e.g. "coder.txt" → "coder"). Used as key in Agent.parallel() results.
+        self.name: str | None = None  # Auto-set by with_context() (e.g. "coder.txt" → "coder"). Used as key in Agent.parallel() results.
         self.model = model
         self.prompts_dir = prompts_dir
 
@@ -1686,7 +1682,7 @@ class Agent:
             {"urlContext": {}},
         ]
         self.response_format: Any | None = None
-        self.codex_reasoning_effort: str = "xhigh"  # Codex only: low/medium/high/xhigh
+        self.codex_reasoning_effort: str = "medium"  # Codex only: low/medium/high/xhigh
 
         # Session Management (lazy-initialized default session for backward compatibility)
         self._default_session: AgentSession | None = None
@@ -1807,14 +1803,14 @@ class Agent:
         clone.client_type = self.client_type
         clone.CLIENT_ID = self.CLIENT_ID
         clone.CLIENT_SECRET = self.CLIENT_SECRET
-        clone.SCOPES = self.SCOPES # shared list
+        clone.SCOPES = self.SCOPES  # shared list
         clone.creds_dir = self.creds_dir
         clone._primary_creds_path = self._primary_creds_path
         clone.CODE_ASSIST_ENDPOINT = self.CODE_ASSIST_ENDPOINT
         clone.CODE_ASSIST_API_VERSION = self.CODE_ASSIST_API_VERSION
         clone.BASE_URL = self.BASE_URL
-        clone.credential_pool = self.credential_pool.copy() # own copy for thread safety
-        clone.credentials = self.credentials               # shared ref
+        clone.credential_pool = self.credential_pool.copy()  # own copy for thread safety
+        clone.credentials = self.credentials  # shared ref
         clone.backup_model = self.backup_model
 
         # --- Copied config (lightweight, per-instance) ---
@@ -2020,7 +2016,8 @@ class Agent:
             try:
                 creds.refresh(Request())
             except Exception as e:
-                print(f"[Agent] Token refresh failed for {getattr(creds, 'account_name', 'unknown')}: {e}", file=sys.stderr)
+                print(f"[Agent] Token refresh failed for {getattr(creds, 'account_name', 'unknown')}: {e}",
+                      file=sys.stderr)
         return creds
 
     def _is_retryable_error(self, status_code: int, response_text: str = "") -> bool:
@@ -2320,7 +2317,8 @@ class Agent:
                         content_item = {"type": "input_file", "filename": fname, "file_data": data_url}
 
                     # Try to append to existing user message or create one
-                    if codex_input and codex_input[-1].get("type") == "message" and codex_input[-1].get("role") == "user":
+                    if codex_input and codex_input[-1].get("type") == "message" and codex_input[-1].get(
+                            "role") == "user":
                         codex_input[-1]["content"].append(content_item)
                     else:
                         codex_input.append({
@@ -2362,7 +2360,8 @@ class Agent:
                         })
                     elif role == "user":
                         # Try to append to existing user message
-                        if codex_input and codex_input[-1].get("type") == "message" and codex_input[-1].get("role") == "user":
+                        if codex_input and codex_input[-1].get("type") == "message" and codex_input[-1].get(
+                                "role") == "user":
                             codex_input[-1]["content"].append({"type": "input_text", "text": text})
                         else:
                             codex_input.append({
@@ -2549,7 +2548,7 @@ class Agent:
         return result
 
     async def _generate_codex(self, session: aiohttp.ClientSession, index: int,
-                               prompt: str | list[dict], creds, files: list[str] = None) -> Response:
+                              prompt: str | list[dict], creds, files: list[str] = None) -> Response:
         """
         Internal async method to call the Codex Responses API (blocking mode).
         Includes retry logic with credential rotation.
@@ -2639,8 +2638,9 @@ class Agent:
 
                         if response.status == 429 or response.status == 503:
                             account = getattr(current_creds, 'email', 'unknown')
-                            print(f"[Agent] Retryable error on {account} ({self._get_active_model()}): {response.status}",
-                                  file=sys.stderr)
+                            print(
+                                f"[Agent] Retryable error on {account} ({self._get_active_model()}): {response.status}",
+                                file=sys.stderr)
                             if self._rotate_credential() is None:
                                 break
                             continue
@@ -2664,8 +2664,8 @@ class Agent:
         return Response(error=f"All Codex credentials exhausted. Last error: {last_error}")
 
     async def _generate_stream_codex(self, session: aiohttp.ClientSession,
-                                      prompt: str | list[dict], creds,
-                                      files: list[str] = None) -> AsyncGenerator[str | dict[str, str], None]:
+                                     prompt: str | list[dict], creds,
+                                     files: list[str] = None) -> AsyncGenerator[str | dict[str, str], None]:
         """
         Internal async method to STREAM the Codex Responses API.
         Yields dict chunks compatible with _iterate_generator.
@@ -2692,7 +2692,8 @@ class Agent:
                         last_error = f"HTTP 403: {err_text[:200]}"
                         current_creds.expired = True
                         account = getattr(current_creds, 'email', 'unknown')
-                        print(f"[Agent] Codex stream account {account} returned 403, marking as expired.", file=sys.stderr)
+                        print(f"[Agent] Codex stream account {account} returned 403, marking as expired.",
+                              file=sys.stderr)
                         if self._rotate_credential() is None:
                             break
                         continue
@@ -2972,7 +2973,6 @@ class Agent:
             })
 
         return tools
-
 
     # =========================================================================
     # SECTION 3: GENERATION LOGIC
@@ -3614,8 +3614,8 @@ class Agent:
                     })
                 elif self.client_type == 'GEMINI-CLI':
                     # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{active_model} (win32; x64; terminal)'
-                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
-
+                    headers[
+                        'User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
                 # Execute Request with retry logic
                 try:
@@ -3774,9 +3774,13 @@ class Agent:
                 }
                 if self.client_type == 'ANTIGRAVITY':
                     headers.update({
-                        # "User-Agent": 'antigravity/1.15.8 Windows_NT/x64',
-                        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
-                        # 'X-Goog-Api-Client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
+                        "User-Agent": '`antigravity/hub/9.9.9 Windows_NT/x64`',
+                        # "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
+                        'Content-Type': 'application/json',
+                        'X-Client-Name': 'antigravity',
+                        'X-Client-Version': "9.9.9",
+                        'x-goog-api-client': 'gl-node/18.18.2 fire/0.8.6 grpc/1.10.x',
+
                         'Client-Metadata': json.dumps({
                             "ideType": "IDE_UNSPECIFIED",
                             "platform": "PLATFORM_UNSPECIFIED",
@@ -3785,8 +3789,8 @@ class Agent:
                     })
                 elif self.client_type == 'GEMINI-CLI':
                     # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{active_model} (win32; x64; terminal)'
-                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
-
+                    headers[
+                        'User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
                 try:
                     if current_creds.expired:
@@ -3947,14 +3951,14 @@ class Agent:
         return dict(zip(prompts, results))
 
     async def _generate_image(
-        self,
-        prompt: str,
-        model: str,
-        system_prompt: str | None = None,
-        files: list[str] = None,
-        aspect_ratio: str = "1:1",
-        image_size: str = "4K",
-        person_generation: str = "",
+            self,
+            prompt: str,
+            model: str,
+            system_prompt: str | None = None,
+            files: list[str] = None,
+            aspect_ratio: str = "1:1",
+            image_size: str = "4K",
+            person_generation: str = "",
     ) -> dict:
         """
         Internal async method to call the image generation API.
@@ -4037,8 +4041,8 @@ class Agent:
                     })
                 elif self.client_type == 'GEMINI-CLI':
                     # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{model} (win32; x64)'
-                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
-
+                    headers[
+                        'User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
                 try:
                     if current_creds.expired:
@@ -4145,81 +4149,79 @@ class Agent:
 
         # total which is too short for complex tasks. 10800s = 3 hours.
         _timeout = aiohttp.ClientTimeout(total=10800, sock_read=10800)
-        async with aiohttp.ClientSession(timeout=_timeout) as session:
-            async for chunk in self._generate_stream(session, prompt, self.credentials, files=files):
-                if isinstance(chunk, dict):
-                    kind = chunk.get("type")
-                    content = chunk.get("content", "")
+        try:
+            async with aiohttp.ClientSession(timeout=_timeout) as session:
+                try:
+                    async for chunk in self._generate_stream(session, prompt, self.credentials, files=files):
+                        if isinstance(chunk, dict):
+                            kind = chunk.get("type")
+                            content = chunk.get("content", "")
 
-                    if kind == "thought":
-                        # Simplification: Yield content immediately
+                            if kind == "thought":
+                                # Simplification: Yield content immediately
 
-                        # Buffer logic for topic detection
-                        thought_buffer += content
+                                # Buffer logic for topic detection
+                                thought_buffer += content
 
-                        topic = None
-                        # Check for completion
-                        match = heading_pattern.search(thought_buffer)
-                        if match:
-                            topic = match.group(1).strip()
-                            # Clear buffer up to end of match to avoid re-triggering
-                            thought_buffer = thought_buffer[match.end():]
+                                topic = None
+                                # Check for completion
+                                match = heading_pattern.search(thought_buffer)
+                                if match:
+                                    topic = match.group(1).strip()
+                                    # Clear buffer up to end of match to avoid re-triggering
+                                    thought_buffer = thought_buffer[match.end():]
+                                else:
+                                    # Prune buffer loosely
+                                    if len(thought_buffer) > 200:
+                                        # Keep last 50 chars to allow for split **
+                                        thought_buffer = thought_buffer[-50:]
+
+                                yield StreamChunk(thought=content, thought_topic=topic)
+
+                            elif kind == "function_call":
+                                # Handle tool call from stream
+                                fc_data = content  # content is a dict with name, args, thought_signature
+                                tc = ToolCall(
+                                    name=fc_data.get("name", ""),
+                                    args=fc_data.get("args", {}),
+                                )
+                                # Set thought signature internally
+                                tc.thought_signature = fc_data.get("thought_signature")
+                                yield StreamChunk(tool_call=tc)
+
+                            elif kind == "finish_reason":
+                                yield StreamChunk(finish_reason=content)
+
+                            elif kind == "grounding_metadata":
+                                # Parse grounding metadata from stream using helper
+                                gm = self._parse_grounding_metadata(content)
+                                yield StreamChunk(grounding_metadata=gm)
+
+                            elif kind == "thought_signature":
+                                # Yield thought signature for non-FC responses
+                                yield StreamChunk(thought_signature=content)
+
+                            elif kind == "codex_reasoning":
+                                # Codex encrypted reasoning item — store for trace replay on next turn
+                                yield StreamChunk(codex_reasoning=content)
+
+                            else:
+                                # Text
+                                if thought_buffer: thought_buffer = ""
+                                yield StreamChunk(text=content)
+
                         else:
-                            # Prune buffer loosely
-                            if len(thought_buffer) > 200:
-                                # Keep last 50 chars to allow for split **
-                                thought_buffer = thought_buffer[-50:]
-
-                        yield StreamChunk(thought=content, thought_topic=topic)
-
-                    elif kind == "function_call":
-                        # Handle tool call from stream
-                        fc_data = content  # content is a dict with name, args, thought_signature
-                        tc = ToolCall(
-                            name=fc_data.get("name", ""),
-                            args=fc_data.get("args", {}),
-                        )
-                        # Set thought signature internally
-                        tc.thought_signature = fc_data.get("thought_signature")
-                        yield StreamChunk(tool_call=tc)
-
-                    elif kind == "finish_reason":
-                        yield StreamChunk(finish_reason=content)
-
-                    elif kind == "grounding_metadata":
-                        # Parse grounding metadata from stream using helper
-                        gm = self._parse_grounding_metadata(content)
-                        yield StreamChunk(grounding_metadata=gm)
-
-                    elif kind == "thought_signature":
-                        # Yield thought signature for non-FC responses
-                        yield StreamChunk(thought_signature=content)
-
-                    elif kind == "codex_reasoning":
-                        # Codex encrypted reasoning item — store for trace replay on next turn
-                        yield StreamChunk(codex_reasoning=content)
-
-                    else:
-                        # Text
-                        if thought_buffer: thought_buffer = ""
-                        yield StreamChunk(text=content)
-
-                else:
-                    # Raw string/error
-                    yield StreamChunk(error=str(chunk))
+                            # Raw string/error
+                            yield StreamChunk(error=str(chunk))
+                except (GeneratorExit, asyncio.CancelledError):
+                    return
+        except (GeneratorExit, asyncio.CancelledError):
+            return
 
     def _sync_iterator(self, async_gen):
         """
         Helper to consume an async generator synchronously.
         """
-        # We need a fresh loop for this iterator to be consumed synchronously
-        # safely without conflicts if we are already in a loop?
-        # Actually, `asyncio.run` creates a new loop. We can't easily yield from it.
-        # The best way for a sync iterator is to run a loop in a separate thread OR
-        # just accept that we are blocking on each chunk.
-
-        # Simplified approach: Use a runner that steps the generator
-
         loop = asyncio.new_event_loop()
         try:
             while True:
@@ -4233,7 +4235,15 @@ class Agent:
                 except StopAsyncIteration:
                     break
         finally:
-            loop.close()
+            try:
+                if hasattr(async_gen, 'aclose'):
+                    loop.run_until_complete(async_gen.aclose())
+            except Exception:
+                pass
+            try:
+                loop.close()
+            except Exception:
+                pass
 
     def ask(self, prompt: str, files: list[str] = None, stream: bool = False,
             response_format: Any = None, auto_execute: bool = False) -> Response | StreamingResponse:
@@ -4320,7 +4330,8 @@ class Agent:
                 # For Codex: inject reasoning items before tool calls
                 if self.client_type == "CODEX":
                     reasoning_items = getattr(response, '_codex_reasoning_items', None) or \
-                                      getattr(response.tool_calls[0], '_codex_reasoning_items', None) if response.tool_calls else None
+                                      getattr(response.tool_calls[0], '_codex_reasoning_items',
+                                              None) if response.tool_calls else None
                     if reasoning_items:
                         for ri in reasoning_items:
                             model_parts.insert(0, {
@@ -4334,7 +4345,8 @@ class Agent:
                 if response.thought_signature and response.thought_signature != "__codex_reasoning__":
                     part["thoughtSignature"] = response.thought_signature
                 # For Codex: inject reasoning items with text response
-                if self.client_type == "CODEX" and hasattr(response, '_codex_reasoning_items') and response._codex_reasoning_items:
+                if self.client_type == "CODEX" and hasattr(response,
+                                                           '_codex_reasoning_items') and response._codex_reasoning_items:
                     parts_list = []
                     for ri in response._codex_reasoning_items:
                         parts_list.append({
@@ -4499,15 +4511,15 @@ class Agent:
         return AgentTask(agent=self, prompt=prompt, **kwargs)
 
     def generate_image(
-        self,
-        prompt: str,
-        system_prompt: str | None = None,
-        files: list[str] | None = None,
-        model: str = "gemini-3.1-flash-image",
-        aspect_ratio: str = "1:1",
-        image_size: str = "4K",
-        person_generation: str = "",
-        save_path: str | None = None,
+            self,
+            prompt: str,
+            system_prompt: str | None = None,
+            files: list[str] | None = None,
+            model: str = "gemini-3.1-flash-image",
+            aspect_ratio: str = "1:1",
+            image_size: str = "4K",
+            person_generation: str = "",
+            save_path: str | None = None,
     ) -> ImageResponse:
         """
         Generate an image from a text prompt.
@@ -4602,8 +4614,8 @@ class Agent:
 
     @staticmethod
     def parallel(
-        tasks: list,
-        handler: Callable[[int, "Agent"], Any] = None,
+            tasks: list,
+            handler: Callable[[int, "Agent"], Any] = None,
     ) -> dict[int, Any]:
         """
         Run multiple agents in parallel with full feature support.
@@ -4713,9 +4725,8 @@ class Agent:
 
         headers = {'Authorization': f'Bearer {creds.token}', 'Content-Type': 'application/json'}
         if self.client_type == 'ANTIGRAVITY':
-            headers["User-Agent"] = "antigravity/1.15.8 windows/amd64"
-            if self.model == 'gemini-3-flash':
-                headers["User-Agent"] = "Antigravity"
+            headers[
+                "User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36"
 
         try:
             if creds.expired:
@@ -4834,7 +4845,8 @@ class Agent:
 
                     print(f"\n{'=' * 65}\n")
                 else:
-                    print(f"[Agent] Failed to retrieve models. HTTP {resp.status_code}: {resp.text[:200]}", file=sys.stderr)
+                    print(f"[Agent] Failed to retrieve models. HTTP {resp.status_code}: {resp.text[:200]}",
+                          file=sys.stderr)
             except Exception as e:
                 print(f"[Agent] Failed to retrieve models: {e}", file=sys.stderr)
             return
@@ -4868,7 +4880,8 @@ class Agent:
                     print(f" • {m}{marker}")
                 print(f"{'=' * 50}\n")
             else:
-                print(f"[Agent] Failed to retrieve models. HTTP {response.status_code}: {response.text}", file=sys.stderr)
+                print(f"[Agent] Failed to retrieve models. HTTP {response.status_code}: {response.text}",
+                      file=sys.stderr)
         except Exception as e:
             print(f"[Agent] Failed to retrieve models: {e}", file=sys.stderr)
 
@@ -4923,7 +4936,9 @@ class Agent:
             email = result["email"]
 
             if "error" in result:
-                rows.append({"name": email, "plan": "?", "status": "Unknown", "bar": "-- No Data --", "pct": 0, "reset": "N/A", "valid": False})
+                rows.append(
+                    {"name": email, "plan": "?", "status": "Unknown", "bar": "-- No Data --", "pct": 0, "reset": "N/A",
+                     "valid": False})
                 max_name = max(max_name, len(email))
                 continue
 
@@ -4956,10 +4971,12 @@ class Agent:
         for row in rows:
             p_display = (row['plan'][:22] + '..') if len(row['plan']) > 22 else row['plan']
             if not row["valid"]:
-                print(f"{row['name']:<{w_name}} {p_display:<{w_plan}} {'Unknown':<12} {'-- No Data --':<22} {'--':<10} {row['reset']}")
+                print(
+                    f"{row['name']:<{w_name}} {p_display:<{w_plan}} {'Unknown':<12} {'-- No Data --':<22} {'--':<10} {row['reset']}")
             else:
                 pct_str = f"{row['pct']:.2f}%"
-                print(f"{row['name']:<{w_name}} {p_display:<{w_plan}} {row['status']:<12} {row['bar']:<22} {pct_str:<10} {row['reset']}")
+                print(
+                    f"{row['name']:<{w_name}} {p_display:<{w_plan}} {row['status']:<12} {row['bar']:<22} {pct_str:<10} {row['reset']}")
 
         print(f"{'-' * len(header)}\n")
 

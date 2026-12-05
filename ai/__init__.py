@@ -15,6 +15,7 @@ import base64
 import mimetypes
 import inspect
 import threading
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import AsyncGenerator, Callable, Iterator
@@ -201,6 +202,17 @@ class ToolResponse(BaseModel):
             response_data = self.output
         else:
             response_data = {"result": self.output}
+
+        def _clean_crlf(val):
+            if isinstance(val, str):
+                return val.replace("\r\n", "\n").replace("\r", "\n")
+            if isinstance(val, dict):
+                return {k: _clean_crlf(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_clean_crlf(item) for item in val]
+            return val
+
+        response_data = _clean_crlf(response_data)
 
         return {
             "functionResponse": {
@@ -441,6 +453,8 @@ class StreamingResponse:
         for c in reversed(self._chunks):
             if c.thought_signature:
                 return c.thought_signature
+            if c.tool_call and c.tool_call.thought_signature:
+                return c.tool_call.thought_signature
         return None
 
     @property
@@ -657,6 +671,22 @@ class ToolCollection:
         else:
             # Used with parentheses: @tools(description="...")
             return decorator
+
+    @property
+    def funcs(self) -> dict[str, Callable]:
+        """Dictionary of {tool_name: callable} for all tools in this collection."""
+        return {fn.__name__: fn for fn, _ in self._tools}
+
+    def get(self, name: str, default: Any = None) -> Callable | None:
+        """Retrieve a tool function by name."""
+        for fn, _ in self._tools:
+            if fn.__name__ == name:
+                return fn
+        return default
+
+    def list(self) -> list[str]:
+        """List all tool names in this collection."""
+        return [fn.__name__ for fn, _ in self._tools]
 
     def __add__(self, other: ToolCollection) -> ToolCollection:
         """Combine two collections: tools1 + tools2"""
@@ -975,7 +1005,7 @@ class ToolKit:
         required = []
 
         for param_name, param in sig.parameters.items():
-            if param_name in ('self', 'cls'):
+            if param_name in ('self', 'cls') or param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue
 
             # Get type from hints or annotation
@@ -1096,7 +1126,12 @@ class ToolKit:
             "description": description,
             "parameters": parameters
         }
-        self._declarations.append(declaration)
+        for idx, existing in enumerate(self._declarations):
+            if existing.get("name") == name:
+                self._declarations[idx] = declaration
+                break
+        else:
+            self._declarations.append(declaration)
         if handler is not None:
             self._handlers[name] = handler
         return self
@@ -1115,12 +1150,17 @@ class ToolKit:
         Returns:
             ToolResponse with the result.
 
+        Returns an error response (listing the real tool names) for an unknown tool, and an error response for a tool that raises.
+
         Raises:
-            ValueError: If no handler registered for the tool.
+            AgentCancelled: If the tool was stopped; the caller decides how to unwind.
         """
         handler = self._handlers.get(call.name)
         if handler is None:
-            raise ValueError(f"No handler registered for tool: {call.name}")
+            # A model that names a tool that does not exist should be told, with the real names, so it can correct itself;
+            # raising here would end a whole auto-execute loop over one wrong word.
+            names = ", ".join(sorted(self._handlers)) or "none"
+            return ToolResponse(output={"error": f"There is no tool called '{call.name}'. The tools you can call are: {names}."})._with_name(call.name)
 
         try:
             result = handler(**call.args)
@@ -1129,6 +1169,8 @@ class ToolKit:
                 return result._with_name(call.name)
             # Otherwise wrap the result in a ToolResponse
             return ToolResponse(output=result)._with_name(call.name)
+        except AgentCancelled:
+            raise                                # a stop request is not a tool failure: it must reach the caller, never be handed back to the model
         except Exception as e:
             return ToolResponse(output={"error": str(e) or repr(e)})._with_name(call.name)
 
@@ -1143,19 +1185,19 @@ class ToolKit:
             List of ToolResponses in same order.
 
         Note:
-            Automatically deduplicates identical calls (same name + args)
-            to prevent redundant executions from model response errors.
+            Identical calls (same name + args) are executed once and share the result,
+            so a model that repeats a call does not run it twice, and every call is answered.
         """
-        # Deduplicate identical tool calls
-        seen = set()
-        unique_calls = []
+        # Identical calls (same name + args) run once, but every call still gets its own response: providers pair each
+        # function call with an output, and a missing output is an API error (HTTP 400 on Codex).
+        done: dict[tuple, ToolResponse] = {}
+        results = []
         for call in calls:
-            key = (call.name, json.dumps(call.args, sort_keys=True))
-            if key not in seen:
-                seen.add(key)
-                unique_calls.append(call)
-
-        return [self.run(call) for call in unique_calls]
+            key = (call.name, json.dumps(call.args, sort_keys=True, default=str))
+            if key not in done:
+                done[key] = self.run(call)
+            results.append(done[key])
+        return results
 
     # -------------------------------------------------------------------------
     # Context Management Helpers
@@ -1278,10 +1320,11 @@ class ToolKit:
                 else:
                     trace.append({"role": "model", "parts": [part]})
             elif sr.has_tool_calls:
+                sig = sr.thought_signature or next((tc.thought_signature for tc in sr.tool_calls if tc.thought_signature), None)
                 model_parts = []
                 for tc in sr.tool_calls:
-                    if not tc.thought_signature and sr.thought_signature:
-                        tc.thought_signature = sr.thought_signature
+                    if not tc.thought_signature and sig:
+                        tc.thought_signature = sig
                     model_parts.append(tc.to_part())
                 _items = sr.codex_reasoning_items if agent_ct == "CODEX" else None
                 if _items:
@@ -1353,6 +1396,9 @@ class ToolKit:
         """Check if a tool is registered by name."""
         return name in self._handlers  # O(1) dict lookup vs O(n) list()
 
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and name in self._handlers
+
     def remove(self, name: str) -> bool:
         """Remove a tool by name. Returns True if found."""
         for i, d in enumerate(self._declarations):
@@ -1401,6 +1447,18 @@ class ToolKit:
 # -----------------------------------------------------------------------------
 # Session Management - Isolated Chat Sessions
 # -----------------------------------------------------------------------------
+
+
+_LIVE_AGENTS: "weakref.WeakSet[Agent]" = weakref.WeakSet()
+
+
+def cancel_all_agents() -> None:
+    """Cancel every live agent (the host runs one build at a time), including sub-agents built by workflows."""
+    for agent in list(_LIVE_AGENTS):
+        try:
+            agent.cancel()
+        except Exception:
+            pass
 
 
 class AgentSession:
@@ -1626,9 +1684,9 @@ class Agent:
         self._prompts_dir = Path(value)
 
     def __init__(self,
-                 model: str = "gemini-3.1-pro-preview",
+                 model: str = "gemini-3.8-flash-high",
                  prompts_dir: str = "prompts",
-                 client_type: str = "GEMINI-CLI",
+                 client_type: str = "ANTIGRAVITY",
                  primary_account: str | Path | None = None):
         """
         Initialize the Agent.
@@ -1668,7 +1726,7 @@ class Agent:
         #         "  - CODEX"
         #     )
 
-        self.name: str | None = None # Auto-set by with_context() (e.g. "coder.txt" → "coder"). Used as key in Agent.parallel() results.
+        self.name: str | None = None # Auto-set by with_context() (e.g. "coder.md" / "coder.txt" → "coder"). Used as key in Agent.parallel() results.
         self.model = model
         self.prompts_dir = prompts_dir
 
@@ -1763,6 +1821,7 @@ class Agent:
 
         # 6. Cancellation Support
         self._cancel_event = threading.Event()
+        _LIVE_AGENTS.add(self)
 
         # 7. Initialize ToolKit and Context (must be after self is fully set up)
         self.tools = ToolKit(self)
@@ -1827,9 +1886,19 @@ class Agent:
         clone._current_cred_index = 0
         clone._using_backup_model = False
         clone._cancel_event = threading.Event()
+        _LIVE_AGENTS.add(clone)
         clone._tools_pending_init = False
         clone.tools = ToolKit(clone)
         clone.context = ContextManager()
+
+        # Cancelling a parent must also stop its clones (designer/worker/reviewer sub-agents).
+        clone._children = weakref.WeakSet()
+        children = self.__dict__.get("_children")
+        if children is None:
+            children = self._children = weakref.WeakSet()
+        children.add(clone)
+        if self._cancel_event.is_set():
+            clone._cancel_event.set()
 
         return clone
 
@@ -2405,9 +2474,11 @@ class Agent:
             if isinstance(node, dict):
                 # Remove title
                 node.pop("title", None)
-                # Add additionalProperties: false for object types
+                # Add additionalProperties: false for object types, and ensure all properties are required in strict mode
                 if node.get("type") == "object":
                     node["additionalProperties"] = False
+                    if "properties" in node:
+                        node["required"] = list(dict.fromkeys(node.get("required", []) + list(node["properties"].keys())))
                 # Recurse into children
                 for key, val in list(node.items()):
                     node[key] = clean_for_codex(val)
@@ -2795,14 +2866,14 @@ class Agent:
                 headers["User-Agent"] = "Antigravity"
 
         # Attempt 1
-        response = requests.request(method, url, headers=headers, json=json_data)
+        response = requests.request(method, url, headers=headers, json=json_data, timeout=120)
 
         # Retry on 401 (Token Expired)
         if response.status_code == 401:
             try:
                 creds.refresh(Request())
                 headers['Authorization'] = f'Bearer {creds.token}'
-                response = requests.request(method, url, headers=headers, json=json_data)
+                response = requests.request(method, url, headers=headers, json=json_data, timeout=120)
             except Exception as e:
                 print(f"Force refresh failed during request: {e}")
 
@@ -2925,8 +2996,8 @@ class Agent:
 
     def with_context(self, context_file: str, **kwargs) -> "Agent":
         """
-        Creates a NEW Agent instance with a specific system prompt loaded from a file.
-        Useful for chaining: `agent('coder.txt').ask('help me')`
+        Creates a NEW Agent instance with a specific system prompt loaded from a file (.txt or .md).
+        Useful for chaining: `agent('coder.md').ask('help me')` or `agent('coder.txt').ask('help me')`
         """
         ctx_path = self.prompts_dir / context_file
         if not ctx_path.exists():
@@ -2941,7 +3012,7 @@ class Agent:
         new_agent = self.copy()
         new_agent.system_prompt = formatted_prompt
 
-        # Auto-name from filename (e.g. "coder.txt" -> "coder")
+        # Auto-name from filename (e.g. "coder.md" / "coder.txt" -> "coder")
         new_agent.name = Path(context_file).stem
 
         return new_agent
@@ -3382,6 +3453,36 @@ class Agent:
 
         return url, system_prompt
 
+    def repair_history(self, history: list[dict[str, Any]] | None = None) -> int:
+        """Answer every function call that has no response, so an interrupted turn cannot break the conversation.
+
+        A turn that is stopped, or fails, between the model asking for a tool and the tool's answer being recorded leaves a
+        function call with no response. Providers reject such a history (HTTP 400 on Codex, an error on Gemini), and since the
+        history is kept, every later message would fail too. Each missing response is filled with a short "not run" note.
+        Works on the default session's history unless one is given. Returns how many notes were added."""
+        hist = self.history if history is None else history
+        added = 0
+        i = 0
+        while i < len(hist):
+            msg = hist[i]
+            calls = [p["functionCall"].get("name", "") for p in msg.get("parts", []) if isinstance(p, dict) and p.get("functionCall")] if msg.get("role") == "model" else []
+            if calls:
+                nxt = hist[i + 1] if i + 1 < len(hist) else None
+                have = [p["functionResponse"].get("name", "") for p in (nxt or {}).get("parts", []) if isinstance(p, dict) and p.get("functionResponse")] if nxt and nxt.get("role") == "user" else []
+                missing = list(calls)
+                for name in have:
+                    if name in missing:
+                        missing.remove(name)
+                if missing:
+                    stubs = [{"functionResponse": {"name": n, "response": {"error": "This tool did not run: the turn was stopped or failed before it finished."}}} for n in missing]
+                    if nxt and nxt.get("role") == "user" and have:
+                        nxt["parts"] = [p for p in nxt["parts"] if isinstance(p, dict) and p.get("functionResponse")] + stubs + [p for p in nxt["parts"] if not (isinstance(p, dict) and p.get("functionResponse"))]
+                    else:
+                        hist.insert(i + 1, {"role": "user", "parts": stubs})
+                    added += len(stubs)
+            i += 1
+        return added
+
     def clear_memory(self):
         """Resets the conversation history for the default session."""
         self._get_default_session().clear()
@@ -3405,6 +3506,8 @@ class Agent:
                 print(chunk.text, end="")
         """
         self._cancel_event.set()
+        for child in list(self.__dict__.get("_children") or ()):
+            child.cancel()
 
     def _check_cancelled(self):
         """Check if cancellation was requested and raise if so."""
@@ -3858,10 +3961,14 @@ class Agent:
                                     candidates = data.get('candidates')
                                     if candidates:
                                         parts = candidates[0].get('content', {}).get('parts', [])
+                                        # Look ahead in candidate parts so thoughtSignature is known for all function calls
+                                        for p in parts:
+                                            if p.get('thoughtSignature'):
+                                                last_thought_sig = p.get('thoughtSignature')
+
                                         first_fc = True
                                         has_fc = False
                                         for part in parts:
-                                            # Track thought signature (on first FC or last text part)
                                             if part.get('thoughtSignature'):
                                                 last_thought_sig = part.get('thoughtSignature')
 
@@ -3874,7 +3981,7 @@ class Agent:
                                                     "content": {
                                                         "name": fc_data.get('name', ''),
                                                         "args": fc_data.get('args', {}),
-                                                        "thought_signature": thought_sig if first_fc else None
+                                                        "thought_signature": thought_sig
                                                     }
                                                 }
                                                 first_fc = False
@@ -4139,7 +4246,7 @@ class Agent:
         heading_pattern = re.compile(r'\*\*(.*?)\*\*')
 
         # total which is too short for complex tasks. 10800s = 3 hours.
-        _timeout = aiohttp.ClientTimeout(total=10800, sock_read=10800)
+        _timeout = aiohttp.ClientTimeout(total=10800, sock_connect=30, sock_read=300)
         try:
             async with aiohttp.ClientSession(timeout=_timeout) as session:
                 try:
@@ -4220,8 +4327,19 @@ class Agent:
                     # Check for cancellation
                     self._check_cancelled()
 
-                    # Run just the next step
-                    chunk = loop.run_until_complete(async_gen.__anext__())
+                    # Await next chunk in a Task so cancel() interrupts blocked network waits promptly
+                    task = loop.create_task(async_gen.__anext__())
+                    while not task.done():
+                        if self._cancel_event.is_set():
+                            task.cancel()
+                            try:
+                                loop.run_until_complete(task)
+                            except BaseException:
+                                pass
+                            self._check_cancelled()
+                        loop.run_until_complete(asyncio.wait({task}, timeout=0.25))
+                    self._check_cancelled()
+                    chunk = task.result()
                     yield chunk
                 except StopAsyncIteration:
                     break
@@ -4282,13 +4400,19 @@ class Agent:
             if stream:
                 if auto_execute:
                     raise ValueError("auto_execute is not supported with stream=True")
-                iterator = self._sync_iterator(self._iterate_generator(prompt, files=files))
+                # Reuse the already-built trace so attachments are read and encoded once, not twice.
+                iterator = self._sync_iterator(self._iterate_generator(list(initial_trace), files=None))
 
                 # Callback to store model response in trace after stream is consumed
                 # This is necessary for tools.respond() to work correctly
                 def on_stream_complete(sr: StreamingResponse):
                     if sr.has_tool_calls:
-                        model_parts = [tc.to_part() for tc in sr.tool_calls]
+                        sig = sr.thought_signature or next((tc.thought_signature for tc in sr.tool_calls if tc.thought_signature), None)
+                        model_parts = []
+                        for tc in sr.tool_calls:
+                            if not tc.thought_signature and sig:
+                                tc.thought_signature = sig
+                            model_parts.append(tc.to_part())
                         # For Codex: prepend reasoning items for trace replay
                         _items = sr.codex_reasoning_items if self.client_type == "CODEX" else None
                         if _items:
@@ -4449,7 +4573,7 @@ class Agent:
             agent("Hello", stream=True) -> Returns StreamingResponse
             agent("Hello", auto_execute=True) -> Auto-execute tools
             agent(["A", "B"]) -> Returns Dict[str, Response]
-            agent("coder.txt", lang="python")("Write code") -> Context Loading
+            agent("coder.md", lang="python")("Write code") -> Context Loading (.md or .txt)
         """
         if arg is None:
             return self.ask
@@ -4458,8 +4582,8 @@ class Agent:
         if isinstance(arg, list):
             return self.batch(arg, files=files)
 
-        # If arg ends in .txt, treat as context file loading
-        if isinstance(arg, str) and arg.endswith(".txt"):
+        # If arg ends in .txt or .md, treat as context file loading
+        if isinstance(arg, str) and arg.endswith((".txt", ".md")):
             return self.with_context(arg, **kwargs)
 
         # Default: treat as prompt
