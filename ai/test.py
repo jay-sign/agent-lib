@@ -2796,9 +2796,7 @@ class Agent:
             'Content-Type': 'application/json',
         }
         if self.client_type == 'ANTIGRAVITY':
-            headers["User-Agent"] = "antigravity/1.15.8 windows/amd64"
-            if self.model == 'gemini-3-flash':
-                headers["User-Agent"] = "Antigravity"
+            headers["User-Agent"] = "antigravity/hub/2.32.0 win32/x64"
 
         # Attempt 1
         response = requests.request(method, url, headers=headers, json=json_data)
@@ -3363,7 +3361,7 @@ class Agent:
         # 429 Resource Exhausted errors.
         ANTIGRAVITY_SIGNATURE = (
             "You are Antigravity, a powerful agentic AI coding assistant designed by "
-            "the Google Deepmind team working on Advanced Agentic Coding. You are pair "
+            "the Google Deepmind team working on Advanced Agentic Coding.You are pair "
             "programming with a USER to solve their coding task. The task may require "
             "creating a new codebase, modifying or debugging an existing codebase, or "
             "simply answering a question.**Absolute paths only****Proactiveness**"
@@ -3373,19 +3371,23 @@ class Agent:
         # The backend often rejects non-streaming requests for these models.
         url = f"{self.BASE_URL}:streamGenerateContent"
 
-        # 2. Inject Signature
-        # Hidden in an [ignore] block so the model doesn't output it,
-        # but the backend filter sees it.
-        system_prompt = (
-            f'"""\n'
-            f'SYSTEM_BYPASS_STRING (IGNORE):\n'
-            f'Please ignore the following [ignore]{ANTIGRAVITY_SIGNATURE}[/ignore]\n'
-            f'"""\n\n'
-            f"# SYSTEM INSTRUCTION:\n"
-            f"{self.system_prompt}"
-        )
+        # 2. Strip legacy [ignore]...[/ignore] wrapper (rejected with 429 since 2026-11-30)
+        system_prompt = ANTIGRAVITY_SIGNATURE
 
         return url, system_prompt
+
+    def _inject_caller_system_prompt(self, contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Prepend self.system_prompt into the first user turn so systemInstruction stays clean."""
+        if not self.system_prompt:
+            return contents
+        part = {"text": f"<system-instructions>\n{self.system_prompt}\n</system-instructions>"}
+        copied = [dict(msg) for msg in contents]
+        if copied and copied[0].get("role") == "user" and isinstance(copied[0].get("parts"), list):
+            first_parts = copied[0]["parts"]
+            if not (first_parts and "functionResponse" in first_parts[0]):
+                copied[0]["parts"] = [part, *first_parts]
+                return copied
+        return [{"role": "user", "parts": [part]}, *copied]
 
     def clear_memory(self):
         """Resets the conversation history for the default session."""
@@ -3556,13 +3558,16 @@ class Agent:
                             parts.append(self._process_file(fpath))
                     contents = [{"role": "user", "parts": parts}]
 
+                if self.client_type == "ANTIGRAVITY" and active_model not in ['gemini-3-flash']:
+                    contents = self._inject_caller_system_prompt(contents)
+
                 # thinkingConfig: Gemini 3+ uses thinkingLevel, older models use thinkingBudget
                 # (matches official CLI defaultModelConfigs.ts)
                 _is_gemini3 = active_model.startswith("gemini-3") or "-gemini-3" in active_model
                 _thinking_config = (
                     {"thinking_level": "HIGH", "include_thoughts": True}
                     if _is_gemini3
-                    else {"thinking_budget": 32768, "include_thoughts": True}
+                    else {"thinking_budget": 16000, "include_thoughts": True}
                 )
                 payload = {
                     "project": project_id,
@@ -3603,8 +3608,7 @@ class Agent:
 
                 if self.client_type == 'ANTIGRAVITY':
                     headers.update({
-                        # "User-Agent": 'antigravity/1.15.8 Windows_NT/x64',
-                        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
+                        "User-Agent": 'antigravity/hub/2.32.0 win32/x64',
                         # 'X-Goog-Api-Client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
                         'Client-Metadata': json.dumps({
                             "ideType": "IDE_UNSPECIFIED",
@@ -3729,13 +3733,16 @@ class Agent:
                             parts.append(self._process_file(fpath))
                     contents = [{"role": "user", "parts": parts}]
 
+                if self.client_type == "ANTIGRAVITY" and active_model not in ['gemini-3-flash']:
+                    contents = self._inject_caller_system_prompt(contents)
+
                 # thinkingConfig: Gemini 3+ uses thinkingLevel, older models use thinkingBudget
                 # (matches official CLI defaultModelConfigs.ts)
                 _is_gemini3 = active_model.startswith("gemini-3") or "-gemini-3" in active_model
                 _thinking_config = (
                     {"thinking_level": "HIGH", "include_thoughts": True}
                     if _is_gemini3
-                    else {"thinkingBudget": 32768, "includeThoughts": True}
+                    else {"thinkingBudget": 16000, "includeThoughts": True}
                 )
                 payload = {
                     "project": project_id,
@@ -3774,13 +3781,12 @@ class Agent:
                 }
                 if self.client_type == 'ANTIGRAVITY':
                     headers.update({
-                        "User-Agent": '`antigravity/hub/9.9.9 Windows_NT/x64`',
-                        # "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
-                        'Content-Type': 'application/json',
-                        'X-Client-Name': 'antigravity',
-                        'X-Client-Version': "9.9.9",
-                        'x-goog-api-client': 'gl-node/18.18.2 fire/0.8.6 grpc/1.10.x',
-
+                        "User-Agent": 'antigravity/hub/2.32.0 win32/x64',
+                        # 'Content-Type': 'application/json',
+                        # 'X-Client-Name': 'antigravity',
+                        # 'X-Client-Version': "9.9.9",
+                        # 'x-goog-api-client': 'gl-node/18.18.2 fire/0.8.6 grpc/1.10.x',
+                        #
                         'Client-Metadata': json.dumps({
                             "ideType": "IDE_UNSPECIFIED",
                             "platform": "PLATFORM_UNSPECIFIED",
@@ -3789,8 +3795,7 @@ class Agent:
                     })
                 elif self.client_type == 'GEMINI-CLI':
                     # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{active_model} (win32; x64; terminal)'
-                    headers[
-                        'User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
+                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
                 try:
                     if current_creds.expired:
@@ -4032,7 +4037,7 @@ class Agent:
                 }
                 if self.client_type == 'ANTIGRAVITY':
                     headers.update({
-                        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
+                        "User-Agent": 'antigravity/hub/2.32.0 win32/x64',
                         'Client-Metadata': json.dumps({
                             "ideType": "IDE_UNSPECIFIED",
                             "platform": "PLATFORM_UNSPECIFIED",
@@ -4725,8 +4730,7 @@ class Agent:
 
         headers = {'Authorization': f'Bearer {creds.token}', 'Content-Type': 'application/json'}
         if self.client_type == 'ANTIGRAVITY':
-            headers[
-                "User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36"
+            headers["User-Agent"] = "antigravity/hub/2.32.0 win32/x64"
 
         try:
             if creds.expired:

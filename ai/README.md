@@ -76,7 +76,7 @@ agent = Agent(
 # Antigravity
 agent = Agent(
     client_type="ANTIGRAVITY",
-    model="gemini-3.8-flash-high",
+    model="gemini-4-hydrogen-high",
 )
 ```
 

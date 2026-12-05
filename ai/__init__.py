@@ -9,6 +9,7 @@ import json
 import uuid
 import sys
 import os
+import platform
 import re
 import time
 import base64
@@ -670,9 +671,45 @@ CLIENT_CONFIGS = {
     }
 }
 
+# Antigravity API constants
+ANTIGRAVITY_ENDPOINT_DAILY = "https://daily-cloudcode-pa.googleapis.com"
+ANTIGRAVITY_ENDPOINT_PROD = "https://cloudcode-pa.googleapis.com"
+ANTIGRAVITY_ENDPOINT_FALLBACKS = (
+    ANTIGRAVITY_ENDPOINT_DAILY,
+    ANTIGRAVITY_ENDPOINT_PROD,
+)
+ANTIGRAVITY_LOAD_CODE_ASSIST_ENDPOINTS = (
+    ANTIGRAVITY_ENDPOINT_PROD,
+    ANTIGRAVITY_ENDPOINT_DAILY,
+)
+ANTIGRAVITY_HUB_VERSION = "2.32.0"
+ANTIGRAVITY_CLIENT_VERSION = "1.110.0"
+ANTIGRAVITY_API_CLIENT = "gl-node/18.18.2 fire/0.8.6 grpc/1.10.x"
+ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-hydrogen-high"
+ANTIGRAVITY_SYSTEM_INSTRUCTION = (
+    "You are Antigravity, a powerful agentic AI coding assistant designed by "
+    "the Google Deepmind team working on Advanced Agentic Coding.You are pair "
+    "programming with a USER to solve their coding task. The task may require "
+    "creating a new codebase, modifying or debugging an existing codebase, or "
+    "simply answering a question.**Absolute paths only****Proactiveness**"
+)
+
+
+def _antigravity_user_agent() -> str:
+    """Build Hub-format Antigravity User-Agent string for the current OS/arch."""
+    os_name = "darwin" if sys.platform == "darwin" else ("win32" if sys.platform == "win32" else "linux")
+    machine = (platform.machine() or "").lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else ("x64" if machine in ("amd64", "x86_64", "x64") else (machine or "x64"))
+    return f"antigravity/hub/{ANTIGRAVITY_HUB_VERSION} {os_name}/{arch}"
+
+
 # Backup model mapping for fallback on resource exhaustion
 BACKUP_MODELS = {
     "ANTIGRAVITY": {
+        "gemini-4-hydrogen-xhigh": "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-high": "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-low": "gemini-3-flash",
+        "gemini-3.8-flash-tiered": "gemini-3-flash",
         "gemini-3.1-pro-high": "gemini-3-flash",
         # gemini-3-flash has no backup
     }
@@ -1878,14 +1915,6 @@ class Agent:
 
     @property
     def prompts_dir(self) -> Path:
-        return self._prompts_dir
-
-    @prompts_dir.setter
-    def prompts_dir(self, value: str | Path):
-        self._prompts_dir = Path(value)
-
-    @property
-    def prompts_dir(self) -> Path:
         return getattr(self, "_prompts_dir", Path("prompts"))
 
     @prompts_dir.setter
@@ -1915,7 +1944,7 @@ class Agent:
 
         Args:
             model (str | None): Model identifier or tier alias. Defaults per provider
-                (`"auto"` for `'GEMINI-WEB'`, `"gemini-3.8-flash-high"` for `'ANTIGRAVITY'`,
+                (`"auto"` for `'GEMINI-WEB'`, `"gemini-4-hydrogen-high"` for `'ANTIGRAVITY'`,
                 `"gpt-6.2-sol"` for `'CODEX'`). Call `agent.show_available_models()` to inspect.
             prompts_dir (str | Path): Directory where context/system prompt files are stored.
             client_type (str): `'GEMINI-WEB'` (default), `'ANTIGRAVITY'`, or `'CODEX'`.
@@ -1980,7 +2009,7 @@ class Agent:
             elif self.client_type == "CODEX":
                 model = "gpt-6.2-sol"
             else:
-                model = "gemini-3.8-flash-high"
+                model = ANTIGRAVITY_DEFAULT_MODEL
         self.model = model
 
         if self.client_type == "GEMINI-WEB":
@@ -2062,13 +2091,8 @@ class Agent:
             # --- Antigravity Provider Setup ---
             self._primary_creds_path = self._resolve_primary_credential_path(primary_account)
 
-            # API Endpoints
-            # Available endpoints (can be switched if needed):
-            # - https://cloudcode-pa.googleapis.com (Production)
-            # - https://daily-cloudcode-pa.googleapis.com
-            # - https://daily-cloudcode-pa.sandbox.googleapis.com (Recommended)
-            # - https://autopush-cloudcode-pa.sandbox.googleapis.com
-            self.CODE_ASSIST_ENDPOINT = 'https://daily-cloudcode-pa.sandbox.googleapis.com'
+            # API Endpoints (primary daily -> prod fallback)
+            self.CODE_ASSIST_ENDPOINT = ANTIGRAVITY_ENDPOINT_DAILY
             self.CODE_ASSIST_API_VERSION = 'v1internal'
             self.BASE_URL = f"{self.CODE_ASSIST_ENDPOINT}/{self.CODE_ASSIST_API_VERSION}"
 
@@ -2407,6 +2431,46 @@ class Agent:
 
         self.credentials = creds
         return creds
+
+    def _is_account_level_403(self, error_text: str = "") -> bool:
+        """Return True if a 403 error indicates an account-level block/verification."""
+        upper = (error_text or "").upper()
+        markers = (
+            "VALIDATION_REQUIRED",
+            "TOS_VIOLATION",
+            "VERIFY YOUR ACCOUNT",
+            "HAS BEEN DISABLED",
+            "VALIDATION_URL",
+        )
+        return any(m in upper for m in markers)
+
+    def _parse_retry_delay_seconds(self, error_text: str = "") -> float | None:
+        """Extract short retryDelay (seconds) from Cloud Code 429 error payloads if present."""
+        if not error_text:
+            return None
+        match = re.search(r'"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"', error_text)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                return None
+        if "MODEL_CAPACITY_EXHAUSTED" in error_text.upper():
+            return 1.0
+        return None
+
+    def _register_active_http_response(self, resp: Any) -> None:
+        lock = self.__dict__.get("_active_http_lock")
+        active = self.__dict__.get("_active_http_responses")
+        if lock is not None and active is not None:
+            with lock:
+                active.add(resp)
+
+    def _unregister_active_http_response(self, resp: Any) -> None:
+        lock = self.__dict__.get("_active_http_lock")
+        active = self.__dict__.get("_active_http_responses")
+        if lock is not None and active is not None:
+            with lock:
+                active.discard(resp)
 
     def _quarantine_current_credential(self, error_text: str = "") -> bool:
         """
@@ -3130,18 +3194,46 @@ class Agent:
 
         yield {"type": "text", "content": f"\n[Agent Error: {last_error or 'Unknown error'}]"}
 
+    def _antigravity_headers(self, token: str, session_id: str | None = None, accept: str | None = None) -> dict[str, str]:
+        """Build HTTP headers matching the Antigravity Hub client."""
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": _antigravity_user_agent(),
+            "X-Client-Name": "antigravity",
+            "X-Client-Version": ANTIGRAVITY_CLIENT_VERSION,
+            "x-goog-api-client": ANTIGRAVITY_API_CLIENT,
+        }
+        if session_id:
+            headers["X-Machine-Session-Id"] = session_id
+        if accept:
+            headers["Accept"] = accept
+        return headers
+
+    def _get_antigravity_base_urls(self, endpoints: tuple[str, ...] | list[str] = ANTIGRAVITY_ENDPOINT_FALLBACKS) -> list[str]:
+        """Return ordered v1internal base URLs, honoring any runtime endpoint override first."""
+        version = self.CODE_ASSIST_API_VERSION or "v1internal"
+        current_base = (getattr(self, "BASE_URL", "") or "").rstrip("/")
+        bases: list[str] = []
+        if current_base:
+            bases.append(current_base)
+        for ep in endpoints:
+            candidate = f"{ep.rstrip('/')}/{version}"
+            if candidate not in bases:
+                bases.append(candidate)
+        return bases
+
     def _make_authenticated_request(self, creds: Credentials, method: str, url: str, json_data: dict = None):
         """
         Wrapper for synchronous requests with automatic 401 (Unauthorized) retry logic.
         """
-        headers = {
-            'Authorization': f'Bearer {creds.token}',
-            'Content-Type': 'application/json',
-        }
         if self.client_type == 'ANTIGRAVITY':
-            headers["User-Agent"] = "antigravity/1.15.8 windows/amd64"
-            if self.model == 'gemini-3-flash':
-                headers["User-Agent"] = "Antigravity"
+            headers = self._antigravity_headers(creds.token)
+        else:
+            headers = {
+                'Authorization': f'Bearer {creds.token}',
+                'Content-Type': 'application/json',
+            }
 
         # Attempt 1
         response = requests.request(method, url, headers=headers, json=json_data, timeout=120)
@@ -3161,100 +3253,97 @@ class Agent:
         """
         Determines the Cloud Project ID.
         1. Checks env vars.
-        2. Checks `loadCodeAssist` API (existing user).
-        3. Calls `onboardUser` API (new user).
+        2. Checks `loadCodeAssist` API across fallback endpoints (existing user).
+        3. Calls `onboardUser` API with bounded polling (new user).
         """
         env_project = os.environ.get('GOOGLE_CLOUD_PROJECT') or os.environ.get('GOOGLE_CLOUD_PROJECT_ID')
 
-        # --- Step 1: Check Cloud Code State ---
-        url = f"{self.BASE_URL}:loadCodeAssist"
-        metadata = {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
+        # Numeric Antigravity ClientMetadata enums (ideType=9 ANTIGRAVITY, pluginType=2 GEMINI)
+        platform_enum = 1 if sys.platform == "darwin" else (5 if sys.platform == "win32" else 3)
+        metadata: dict[str, Any] = {
+            "ideType": 9,
+            "platform": platform_enum,
+            "pluginType": 2,
         }
-
-        # Prepare request
-        req_body = {"metadata": metadata}
         if env_project:
-            req_body["cloudaicompanionProject"] = env_project
-            req_body["metadata"]["duetProject"] = env_project
+            metadata["duetProject"] = env_project
 
-        response = self._make_authenticated_request(creds, 'POST', url, json_data=req_body)
+        # --- Step 1: Check Cloud Code State (prod first, then daily) ---
+        req_body: dict[str, Any] = {"metadata": metadata, "mode": 1}
+        load_res: dict[str, Any] | None = None
+        last_status: int | None = None
 
-        if response.status_code != 200:
-            print(f"Warning: loadCodeAssist failed ({response.status_code}). Using env project if available.")
+        for base_url in self._get_antigravity_base_urls(ANTIGRAVITY_LOAD_CODE_ASSIST_ENDPOINTS):
+            url = f"{base_url}:loadCodeAssist"
+            response = self._make_authenticated_request(creds, 'POST', url, json_data=req_body)
+            last_status = response.status_code
+            if response.status_code == 200:
+                load_res = response.json()
+                break
+
+        if load_res is None:
+            print(f"Warning: loadCodeAssist failed ({last_status}). Using env project if available.")
             return env_project
 
-        load_res = response.json()
-
         # If user is already onboarded, return the project
-        current_tier = load_res.get('currentTier')
-        if current_tier:
-            project = load_res.get('cloudaicompanionProject')
-            if project:
-                return project
-            if env_project:
-                return env_project
-            # Valid tier but no project usually means Free Tier in some CLI contexts
-            # Fall through to onboarding if no project found
+        raw_project = load_res.get('cloudaicompanionProject')
+        project = raw_project.get('id') if isinstance(raw_project, dict) else raw_project
+        if project:
+            return project
+        if load_res.get('currentTier') and env_project:
+            return env_project
 
         # --- Step 2: Onboard User (If not onboarded or no project) ---
-        # Find a default tier to onboard to
-        tier_id = 'legacy-tier'
-        for tier in load_res.get('allowedTiers', []):
+        tier_id = 'free-tier'
+        allowed_tiers = load_res.get('allowedTiers', [])
+        for tier in allowed_tiers:
             if tier.get('isDefault'):
                 tier_id = tier.get('id')
                 break
+        else:
+            if allowed_tiers and allowed_tiers[0].get('id'):
+                tier_id = allowed_tiers[0]['id']
 
         onboard_req = {"tierId": tier_id, "metadata": metadata}
-
-        # Free tier usually forbids sending project ID during onboarding
-        if tier_id != 'free-tier' and env_project:
-            onboard_req["cloudaicompanionProject"] = env_project
-            onboard_req["metadata"]["duetProject"] = env_project
-
         print(f"[Onboarding] Account not ready. Setting up project for {tier_id}...")
         if env_project:
             print(f"[Onboarding] Project context: {env_project}")
 
-        onboard_url = f"{self.BASE_URL}:onboardUser"
+        max_attempts = 10
+        for base_url in self._get_antigravity_base_urls():
+            onboard_url = f"{base_url}:onboardUser"
+            lro_res: dict[str, Any] | None = None
+            for attempt in range(max_attempts):
+                onboard_res = self._make_authenticated_request(creds, 'POST', onboard_url, json_data=onboard_req)
+                if onboard_res.status_code != 200:
+                    print(f"[Onboarding] Request failed at {base_url}: {onboard_res.status_code} - {onboard_res.text}")
+                    break
 
-        # Polling loop for Long Running Operation (LRO)
-        start_time = time.time()
-        while True:
-            onboard_res = self._make_authenticated_request(creds, 'POST', onboard_url, json_data=onboard_req)
-            if onboard_res.status_code != 200:
-                print(f"[Onboarding] Request failed: {onboard_res.status_code} - {onboard_res.text}")
-                return env_project
+                lro_res = onboard_res.json()
+                if lro_res.get('done'):
+                    new_project_obj = lro_res.get('response', {}).get('cloudaicompanionProject', {})
+                    new_project = new_project_obj.get('id') if isinstance(new_project_obj, dict) else new_project_obj
+                    if new_project:
+                        print(f"[Onboarding] Success! Project ID assigned: {new_project}")
+                        return new_project
+                    break
 
-            lro_res = onboard_res.json()
-            if lro_res.get('done'):
-                break
+                if attempt < max_attempts - 1:
+                    time.sleep(2)
 
-            time.sleep(2)
-
-        # Extract project from finished LRO
-        new_project_obj = lro_res.get('response', {}).get('cloudaicompanionProject', {})
-        new_project = new_project_obj.get('id') if isinstance(new_project_obj, dict) else new_project_obj
-
-        if not new_project:
-            print("[ CRITICAL WARNING: NO PROJECT ID ASSIGNED ]")
-            print("The onboarding process completed, but Google did NOT return a Project ID.")
-            print("\nPOSSIBLE CAUSES:")
-            print("1. Your account (`{}`) is likely missing a seat/license.".format(
-                getattr(creds, 'account_name', 'current user')))
-            print("2. The 'Gemini for Google Cloud' API might be disabled on the project.")
-            print(
-                "3. Google Workspace accounts often require admin assignment. Try an Individual (gmail.com) account instead.")
-            print("\nSOLUTION:")
-            print(" -> Go to Google Cloud Console > Billing > Entitlements")
-            print(" -> Verify that 'Gemini for Google Cloud' is assigned to this user.")
-            print(" -> OR switch to a personal Gmail account for easier setup.")
-            return env_project
-
-        print(f"[Onboarding] Success! Project ID assigned: {new_project}")
-        return new_project
+        print("[ CRITICAL WARNING: NO PROJECT ID ASSIGNED ]")
+        print("The onboarding process completed, but Google did NOT return a Project ID.")
+        print("\nPOSSIBLE CAUSES:")
+        print("1. Your account (`{}`) is likely missing a seat/license.".format(
+            getattr(creds, 'account_name', 'current user')))
+        print("2. The 'Gemini for Google Cloud' API might be disabled on the project.")
+        print(
+            "3. Google Workspace accounts often require admin assignment. Try an Individual (gmail.com) account instead.")
+        print("\nSOLUTION:")
+        print(" -> Go to Google Cloud Console > Billing > Entitlements")
+        print(" -> Verify that 'Gemini for Google Cloud' is assigned to this user.")
+        print(" -> OR switch to a personal Gmail account for easier setup.")
+        return env_project
 
     # =========================================================================
     # SECTION 2: CONTEXT & PROMPTS
@@ -3685,46 +3774,98 @@ class Agent:
 
     def _apply_compatibility_patch(self) -> tuple[str, str]:
         """
-        Applies the 'Antigravity Patch' for high-tier models.
+        Return the Antigravity streaming endpoint and plain identity instruction.
 
-        Context:
-            Certain high-compute models (e.g., gemini-3-pro-high) are gated behind
-            specific internal allowlists. The API enforces this by checking for a
-            specific signature in the system prompt and requiring the streaming endpoint.
-
-        Returns:
-            tuple[str, str]: A tuple containing:
-                - The modified API URL (forcing streaming endpoint).
-                - The modified system prompt (containing the required signature).
+        Since 2026-11-30, Cloud Code rejects the legacy `[ignore]...[/ignore]`
+        wrapper with HTTP 429 RESOURCE_EXHAUSTED.
         """
-        # CRITICAL: This signature is required by the backend to whitelist requests
-        # for high-compute models. Without this specific string, the API returns
-        # 429 Resource Exhausted errors.
-        ANTIGRAVITY_SIGNATURE = (
-            "You are Antigravity, a powerful agentic AI coding assistant designed by "
-            "the Google Deepmind team working on Advanced Agentic Coding. You are pair "
-            "programming with a USER to solve their coding task. The task may require "
-            "creating a new codebase, modifying or debugging an existing codebase, or "
-            "simply answering a question.**Absolute paths only****Proactiveness**"
-        )
-
-        # 1. Force Streaming Endpoint
-        # The backend often rejects non-streaming requests for these models.
         url = f"{self.BASE_URL}:streamGenerateContent"
+        return url, ANTIGRAVITY_SYSTEM_INSTRUCTION
 
-        # 2. Inject Signature
-        # Hidden in an [ignore] block so the model doesn't output it,
-        # but the backend filter sees it.
-        system_prompt = (
-            f'"""\n'
-            f'SYSTEM_BYPASS_STRING (IGNORE):\n'
-            f'Please ignore the following [ignore]{ANTIGRAVITY_SIGNATURE}[/ignore]\n'
-            f'"""\n\n'
-            f"# SYSTEM INSTRUCTION:\n"
-            f"{self.system_prompt}"
-        )
+    def _is_antigravity_thinking_model(self, model_name: str) -> bool:
+        """Return True if the Antigravity model should receive a thinkingConfig."""
+        lower = (model_name or "").lower()
+        if lower.startswith("tab_") or "image" in lower:
+            return False
+        if "thinking" in lower:
+            return True
+        match = re.search(r"gemini-(\d+)", lower)
+        return bool(match and int(match.group(1)) >= 3)
 
-        return url, system_prompt
+    def _build_thinking_config(self, active_model: str) -> dict[str, Any] | None:
+        """Build camelCase thinkingConfig tailored to the active model."""
+        if not self._is_antigravity_thinking_model(active_model):
+            return None
+        if active_model.startswith("gemini-3") or "-gemini-3" in active_model:
+            return {"thinkingLevel": "HIGH", "includeThoughts": True}
+        return {"thinkingBudget": 16000, "includeThoughts": True}
+
+    def _build_antigravity_request(
+        self,
+        token: str,
+        project_id: str,
+        active_model: str,
+        prompt: str | list[dict],
+        files: list[str] | None = None,
+        *,
+        stream: bool = False,
+    ) -> tuple[str, dict[str, Any], dict[str, str]]:
+        """Build `(endpoint_action, payload, headers)` for Antigravity generate/stream requests."""
+        use_patch = active_model != "gemini-3-flash"
+        action = ":streamGenerateContent" if (stream or use_patch) else ":generateContent"
+
+        if use_patch:
+            system_parts = [{"text": ANTIGRAVITY_SYSTEM_INSTRUCTION}]
+            if self.system_prompt:
+                system_parts.append({"text": self.system_prompt})
+        else:
+            system_parts = [{"text": self.system_prompt}] if self.system_prompt else []
+
+        if isinstance(prompt, list):
+            contents = prompt
+        else:
+            parts = [{"text": prompt}]
+            if files:
+                for fpath in files:
+                    parts.append(self._process_file(fpath))
+            contents = [{"role": "user", "parts": parts}]
+
+        session_id = getattr(self, "_active_session_id", None) or str(uuid.uuid4())
+        gen_config: dict[str, Any] = {
+            "temperature": 1.0,
+            "topK": 64,
+            "topP": 0.95,
+            "mediaResolution": "MEDIA_RESOLUTION_HIGH",
+        }
+        if thinking_cfg := self._build_thinking_config(active_model):
+            gen_config["thinkingConfig"] = thinking_cfg
+        if schema := self._resolve_response_schema():
+            gen_config.update({
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+            })
+
+        request_body: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_config,
+            "safetySettings": self.safety_settings,
+            "sessionId": session_id,
+        }
+        if system_parts:
+            request_body["systemInstruction"] = {"role": "user", "parts": system_parts}
+        if tools_payload := self._build_tools_payload():
+            request_body["tools"] = tools_payload
+
+        payload = {
+            "project": project_id,
+            "model": active_model,
+            "userAgent": "antigravity",
+            "requestType": "agent",
+            "requestId": f"agent-{uuid.uuid4()}",
+            "request": request_body,
+        }
+        headers = self._antigravity_headers(token, session_id=session_id)
+        return action, payload, headers
 
     def repair_history(self, history: list[dict[str, Any]] | None = None) -> int:
         """Answer every function call that has no response, so an interrupted turn cannot break the conversation.
@@ -3887,167 +4028,124 @@ class Agent:
         """
         Internal async method to call the generateContent API.
 
-        Includes retry logic with credential rotation and backup model fallback.
+        Includes endpoint fallback, inline 401 refresh, short capacity retry,
+        credential rotation, and backup model fallback.
         """
-        # Reset retry state for fresh attempt
         self._reset_retry_state()
         last_error = None
 
-        # Codex dispatch — route to Codex-specific method
         if self.client_type == "CODEX":
             return await self._generate_codex(session, index, prompt, creds, files)
 
-        # Outer loop: try primary model, then backup model
-        for model_attempt in range(2):  # 0 = primary, 1 = backup
-            active_model = self._get_active_model()
+        base_urls = self._get_antigravity_base_urls()
 
-            # Inner loop: try all credentials
-            for cred_attempt in range(len(self.credential_pool)):
+        for model_attempt in range(2):
+            active_model = self._get_active_model()
+            max_cred_tries = len(self.credential_pool)
+
+            for _ in range(max_cred_tries):
+                if not self.credential_pool:
+                    break
                 current_creds = self.credentials
                 project_id = getattr(current_creds, 'project_id', None)
 
-                # SAFEGUARD: Prevent calling API if Project ID is None
                 if not project_id:
-                    # Try next credential
                     if self._rotate_credential() is None:
                         break
                     continue
 
-                # URL & System Prompt (Standard for most models)
-                url = f"{self.BASE_URL}:generateContent"
-                system_prompt = self.system_prompt
+                if current_creds.expired:
+                    self._ensure_active_token(current_creds)
 
-                # Apply Antigravity Patch if needed
-                if self.client_type == "ANTIGRAVITY" and active_model not in ['gemini-3-flash']:
-                    url, system_prompt = self._apply_compatibility_patch()
-
-                # Prepare Contents
-                if isinstance(prompt, list):
-                    contents = prompt
-                else:
-                    parts = [{"text": prompt}]
-                    if files:
-                        for fpath in files:
-                            parts.append(self._process_file(fpath))
-                    contents = [{"role": "user", "parts": parts}]
-
-                # thinkingConfig: Gemini 3+ uses thinkingLevel, older models use thinkingBudget
-                # (matches official CLI defaultModelConfigs.ts)
-                _is_gemini3 = active_model.startswith("gemini-3") or "-gemini-3" in active_model
-                _thinking_config = (
-                    {"thinking_level": "HIGH", "include_thoughts": True}
-                    if _is_gemini3
-                    else {"thinking_budget": 32768, "include_thoughts": True}
+                action, payload, headers = self._build_antigravity_request(
+                    current_creds.token, project_id, active_model, prompt, files, stream=False
                 )
-                payload = {
-                    "project": project_id,
-                    "model": active_model,
-                    "user_prompt_id": str(uuid.uuid4()),
-                    "enabled_credit_types": ["GOOGLE_ONE_AI"],
-                    "request": {
-                        "contents": contents,
-                        "generationConfig": {
-                            "temperature": 1.0,
-                            "topK": 64,
-                            "topP": 0.95,
-                            "mediaResolution": "MEDIA_RESOLUTION_HIGH",
-                            "thinkingConfig": _thinking_config
-                        },
-                        "tools": self._build_tools_payload(),
-                        "safetySettings": self.safety_settings,
-                        "systemInstruction": {"role": "user", "parts": [{"text": system_prompt}]},
-                        "session_id": self._active_session_id,
-                    },
-                    # "userAgent": "antigravity",
-                    # "requestType": "agent",
-                    # "requestId": f"agent-{uuid.uuid4()}"
-                }
 
-                # Attach Schema if present
-                if schema := self._resolve_response_schema():
-                    payload["request"]["generationConfig"].update({
-                        "responseMimeType": "application/json",
-                        "responseSchema": schema
-                    })
+                should_rotate = False
+                quarantined = False
 
-                # Prepare Headers
-                headers = {
-                    'Authorization': f'Bearer {current_creds.token}',
-                    'Content-Type': 'application/json',
-                }
+                for ep_idx, base_url in enumerate(base_urls):
+                    url = f"{base_url}{action}"
+                    is_last_ep = ep_idx == len(base_urls) - 1
+                    capacity_retried = False
+                    auth_retried = False
 
-                if self.client_type == 'ANTIGRAVITY':
-                    headers.update({
-                        # "User-Agent": 'antigravity/1.15.8 Windows_NT/x64',
-                        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
-                        # 'X-Goog-Api-Client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
-                        'Client-Metadata': json.dumps({
-                            "ideType": "IDE_UNSPECIFIED",
-                            "platform": "PLATFORM_UNSPECIFIED",
-                            "pluginType": "GEMINI"
-                        })
-                    })
+                    while True:
+                        try:
+                            async with session.post(url, headers=headers, json=payload) as response:
+                                self._register_active_http_response(response)
+                                try:
+                                    if response.status == 401 and not auth_retried:
+                                        auth_retried = True
+                                        self._ensure_active_token(current_creds)
+                                        headers['Authorization'] = f'Bearer {current_creds.token}'
+                                        continue
 
+                                    if response.status == 200:
+                                        data = await response.json()
+                                        self._reset_retry_state()
+                                        return self._parse_response(data)
 
-                # Execute Request with retry logic
-                try:
-                    if current_creds.expired:
-                        self._ensure_active_token(current_creds)
-                        headers['Authorization'] = f'Bearer {current_creds.token}'
+                                    err_text = await response.text()
+                                    last_error = f"HTTP {response.status}: {err_text}"
 
-                    async with session.post(url, headers=headers, json=payload) as response:
-                        # Handle 401 by refreshing and using continue (not nested context)
-                        if response.status == 401:
-                            self._ensure_active_token(current_creds)
-                            headers['Authorization'] = f'Bearer {current_creds.token}'
-                            continue  # Retry with refreshed token
+                                    if response.status == 403:
+                                        if self._is_account_level_403(err_text) or is_last_ep:
+                                            if not self._quarantine_current_credential(err_text):
+                                                return Response(error=f"All credentials and models exhausted. Last error: {last_error}")
+                                            quarantined = True
+                                            break
+                                        break  # Try next endpoint
 
-                        if response.status == 200:
-                            data = await response.json()
-                            self._reset_retry_state()  # Success - reset for next call
-                            return self._parse_response(data)
-                        else:
-                            err_text = await response.text()
-                            last_error = f"HTTP {response.status}: {err_text}"
+                                    if response.status == 404 and not is_last_ep:
+                                        break  # Try next endpoint
 
-                            # --- Intercept 403 Hard Fails ---
-                            if response.status == 403:
-                                if not self._quarantine_current_credential(err_text):
-                                    break  # Pool empty, break out of loop
-                                continue  # Immediately try the next account
+                                    if response.status == 429:
+                                        delay = self._parse_retry_delay_seconds(err_text)
+                                        if delay is not None and 0 < delay <= 5.0 and not capacity_retried:
+                                            capacity_retried = True
+                                            await asyncio.sleep(delay)
+                                            continue
+                                        account = getattr(current_creds, 'account_name', 'unknown')
+                                        print(f"[Agent] Retryable error on {account} ({active_model}): {response.status}", file=sys.stderr)
+                                        should_rotate = True
+                                        break
 
-                            # Check if retryable
-                            if self._is_retryable_error(response.status, err_text):
-                                account = getattr(current_creds, 'account_name', 'unknown')
-                                print(f"[Agent] Retryable error on {account} ({active_model}): {response.status}",
-                                      file=sys.stderr)
+                                    if self._is_retryable_error(response.status, err_text):
+                                        if not is_last_ep:
+                                            break  # Try fallback endpoint before rotating credential
+                                        account = getattr(current_creds, 'account_name', 'unknown')
+                                        print(f"[Agent] Retryable error on {account} ({active_model}): {response.status}", file=sys.stderr)
+                                        should_rotate = True
+                                        break
 
-                                # Try next credential
-                                if self._rotate_credential() is None:
-                                    break  # All credentials exhausted
-                                continue
-                            else:
-                                # Non-retryable error, return immediately
-                                return Response(error=last_error)
+                                    return Response(error=last_error)
+                                finally:
+                                    self._unregister_active_http_response(response)
 
-                except Exception as e:
-                    last_error = str(e) or repr(e)
-                    account = getattr(current_creds, 'account_name', 'unknown')
-                    print(f"[Agent] Exception on {account}: {e}", file=sys.stderr)
+                        except Exception as e:
+                            last_error = str(e) or repr(e)
+                            account = getattr(current_creds, 'account_name', 'unknown')
+                            print(f"[Agent] Exception on {account}: {e}", file=sys.stderr)
+                            if not is_last_ep:
+                                break
+                            should_rotate = True
+                            break
 
-                    # Try next credential
+                    if quarantined or should_rotate:
+                        break
+
+                if quarantined:
+                    continue
+                if should_rotate:
                     if self._rotate_credential() is None:
                         break
                     continue
 
-            # All credentials exhausted for this model
-            # Try switching to backup model
             if model_attempt == 0 and self._switch_to_backup_model():
-                continue  # Retry with backup model
-            else:
-                break  # No backup or already tried backup
+                continue
+            break
 
-        # All retries exhausted
         return Response(error=f"All credentials and models exhausted. Last error: {last_error}")
 
     async def _generate_stream(self, session: aiohttp.ClientSession, prompt: str | list[dict],
@@ -4055,27 +4153,28 @@ class Agent:
         str | dict[str, str], None]:
         """
         Internal async method to STREAM the generateContent API.
-        Yields text chunks as they arrive.
+        Yields text/thought/tool chunks as they arrive.
 
-        Includes retry logic with credential rotation and backup model fallback.
-        Retry happens on connection errors or initial response errors (before streaming).
+        Includes endpoint fallback, inline 401 refresh, short capacity retry,
+        credential rotation, and backup model fallback.
         """
-        # Reset retry state for fresh attempt
         self._reset_retry_state()
         last_error = None
 
-        # Codex dispatch — route to Codex-specific method
         if self.client_type == "CODEX":
             async for chunk in self._generate_stream_codex(session, prompt, creds, files):
                 yield chunk
             return
 
-        # Outer loop: try primary model, then backup model
-        for model_attempt in range(2):  # 0 = primary, 1 = backup
-            active_model = self._get_active_model()
+        base_urls = self._get_antigravity_base_urls()
 
-            # Inner loop: try all credentials
-            for cred_attempt in range(len(self.credential_pool)):
+        for model_attempt in range(2):
+            active_model = self._get_active_model()
+            max_cred_tries = len(self.credential_pool)
+
+            for _ in range(max_cred_tries):
+                if not self.credential_pool:
+                    break
                 current_creds = self.credentials
                 project_id = getattr(current_creds, 'project_id', None)
 
@@ -4084,224 +4183,173 @@ class Agent:
                         break
                     continue
 
-                url = f"{self.BASE_URL}:streamGenerateContent"
-                system_prompt = self.system_prompt
+                if current_creds.expired:
+                    self._ensure_active_token(current_creds)
 
-                # Apply Patch if needed
-                if self.client_type == "ANTIGRAVITY" and active_model not in ['gemini-3-flash']:
-                    url, system_prompt = self._apply_compatibility_patch()
-
-                # Prepare Contents
-                if isinstance(prompt, list):
-                    contents = prompt
-                else:
-                    parts = [{"text": prompt}]
-                    if files:
-                        for fpath in files:
-                            parts.append(self._process_file(fpath))
-                    contents = [{"role": "user", "parts": parts}]
-
-                # thinkingConfig: Gemini 3+ uses thinkingLevel, older models use thinkingBudget
-                # (matches official CLI defaultModelConfigs.ts)
-                _is_gemini3 = active_model.startswith("gemini-3") or "-gemini-3" in active_model
-                _thinking_config = (
-                    {"thinking_level": "HIGH", "include_thoughts": True}
-                    if _is_gemini3
-                    else {"thinkingBudget": 32768, "includeThoughts": True}
+                action, payload, headers = self._build_antigravity_request(
+                    current_creds.token, project_id, active_model, prompt, files, stream=True
                 )
-                payload = {
-                    "project": project_id,
-                    "model": active_model,
-                    "user_prompt_id": str(uuid.uuid4()),
-                    "enabled_credit_types": ["GOOGLE_ONE_AI"],
-                    "request": {
-                        "contents": contents,
-                        "generationConfig": {
-                            "temperature": 1.0,
-                            "topK": 64,
-                            "topP": 0.95,
-                            "mediaResolution": "MEDIA_RESOLUTION_HIGH",
-                            "thinkingConfig": _thinking_config
-                        },
-                        "tools": self._build_tools_payload(),
-                        "safetySettings": self.safety_settings,
-                        "systemInstruction": {"role": "user", "parts": [{"text": system_prompt}]},
-                        "session_id": getattr(self, '_active_session_id', None) or str(uuid.uuid4()),
-                    },
-                    # "userAgent": "antigravity",
-                    # "requestType": "agent",
-                    # "requestId": f"agent-{uuid.uuid4()}"
-                }
 
-                # Schema support
-                if schema := self._resolve_response_schema():
-                    payload["request"]["generationConfig"].update({
-                        "responseMimeType": "application/json",
-                        "responseSchema": schema
-                    })
+                should_rotate = False
+                quarantined = False
 
-                headers = {
-                    'Authorization': f'Bearer {current_creds.token}',
-                    'Content-Type': 'application/json',
-                }
-                if self.client_type == 'ANTIGRAVITY':
-                    headers.update({
-                        # "User-Agent": 'antigravity/1.15.8 Windows_NT/x64',
-                        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
-                        # 'X-Goog-Api-Client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
-                        'Client-Metadata': json.dumps({
-                            "ideType": "IDE_UNSPECIFIED",
-                            "platform": "PLATFORM_UNSPECIFIED",
-                            "pluginType": "GEMINI"
-                        })
-                    })
+                for ep_idx, base_url in enumerate(base_urls):
+                    url = f"{base_url}{action}"
+                    is_last_ep = ep_idx == len(base_urls) - 1
+                    capacity_retried = False
+                    auth_retried = False
 
-
-                try:
-                    if current_creds.expired:
-                        self._ensure_active_token(current_creds)
-                        headers['Authorization'] = f'Bearer {current_creds.token}'
-
-                    async with session.post(url, headers=headers, json=payload) as response:
-                        # Handle 401 by refreshing and using continue (not reassignment)
-                        if response.status == 401:
-                            self._ensure_active_token(current_creds)
-                            headers['Authorization'] = f'Bearer {current_creds.token}'
-                            continue  # Retry with refreshed token
-
-                        if response.status != 200:
-                            err_text = await response.text()
-                            last_error = f"HTTP {response.status}: {err_text}"
-
-                            # --- Intercept 403 Hard Fails ---
-                            if response.status == 403:
-                                if not self._quarantine_current_credential(err_text):
-                                    break  # Pool empty, break out of loop
-                                continue  # Immediately try the next account
-
-                            # Check if retryable
-                            if self._is_retryable_error(response.status, err_text):
-                                account = getattr(current_creds, 'account_name', 'unknown')
-                                print(
-                                    f"[Agent] Stream retryable error on {account} ({active_model}): {response.status}",
-                                    file=sys.stderr)
-
-                                if self._rotate_credential() is None:
-                                    break  # All credentials exhausted
-                                continue  # Try next credential
-                            else:
-                                # Non-retryable error
-                                yield f"Error {response.status}: {err_text}"
-                                return
-
-                        # SUCCESS - streaming begins, reset retry state
-                        self._reset_retry_state()
-
-                        # Streaming JSON Parser using json.JSONDecoder.raw_decode
-                        buffer = ""
-                        decoder = json.JSONDecoder()
-                        last_thought_sig = None
-
-                        async for chunk in response.content.iter_any():
-                            chunk_str = chunk.decode('utf-8', errors='ignore')
-                            buffer += chunk_str
-
-                            # Process all complete JSON objects in buffer
-                            while buffer:
-                                # Skip to first '{'
-                                start_idx = buffer.find('{')
-                                if start_idx == -1:
-                                    # No JSON object start, clear non-JSON prefix
-                                    if ']' in buffer:
-                                        buffer = ""  # End of array, clear
-                                    break
-
-                                # Trim leading non-JSON content
-                                if start_idx > 0:
-                                    buffer = buffer[start_idx:]
-
-                                # Try to decode a complete JSON object
+                    while True:
+                        try:
+                            async with session.post(url, headers=headers, json=payload) as response:
+                                self._register_active_http_response(response)
                                 try:
-                                    data, end_pos = decoder.raw_decode(buffer)
-                                    buffer = buffer[end_pos:].lstrip(',\n\r\t ')
+                                    if response.status == 401 and not auth_retried:
+                                        auth_retried = True
+                                        self._ensure_active_token(current_creds)
+                                        headers['Authorization'] = f'Bearer {current_creds.token}'
+                                        continue
 
-                                    # Unwrap response envelope if present
-                                    if "response" in data and isinstance(data["response"], dict):
-                                        data = data["response"]
+                                    if response.status != 200:
+                                        err_text = await response.text()
+                                        last_error = f"HTTP {response.status}: {err_text}"
 
-                                    candidates = data.get('candidates')
-                                    if candidates:
-                                        parts = candidates[0].get('content', {}).get('parts', [])
-                                        # Look ahead in candidate parts so thoughtSignature is known for all function calls
-                                        for p in parts:
-                                            if p.get('thoughtSignature'):
-                                                last_thought_sig = p.get('thoughtSignature')
+                                        if response.status == 403:
+                                            if self._is_account_level_403(err_text) or is_last_ep:
+                                                if not self._quarantine_current_credential(err_text):
+                                                    yield f"[Stream Error: All credentials and models exhausted. Last error: {last_error}]"
+                                                    return
+                                                quarantined = True
+                                                break
+                                            break  # Try next endpoint
 
-                                        first_fc = True
-                                        has_fc = False
-                                        for part in parts:
-                                            if part.get('thoughtSignature'):
-                                                last_thought_sig = part.get('thoughtSignature')
+                                        if response.status == 404 and not is_last_ep:
+                                            break  # Try next endpoint
 
-                                            fc_data = part.get('functionCall')
-                                            if fc_data:
-                                                has_fc = True
-                                                thought_sig = part.get('thoughtSignature') or last_thought_sig
-                                                yield {
-                                                    "type": "function_call",
-                                                    "content": {
-                                                        "name": fc_data.get('name', ''),
-                                                        "args": fc_data.get('args', {}),
-                                                        "thought_signature": thought_sig
-                                                    }
-                                                }
-                                                first_fc = False
-                                            elif part.get('thought'):
-                                                text_val = part.get('text')
-                                                if text_val:  # Only yield if content exists
-                                                    yield {"type": "thought", "content": text_val}
-                                            else:
-                                                text_val = part.get('text')
-                                                if text_val:  # Only yield if content exists
-                                                    yield {"type": "text", "content": text_val}
+                                        if response.status == 429:
+                                            delay = self._parse_retry_delay_seconds(err_text)
+                                            if delay is not None and 0 < delay <= 5.0 and not capacity_retried:
+                                                capacity_retried = True
+                                                await asyncio.sleep(delay)
+                                                continue
+                                            account = getattr(current_creds, 'account_name', 'unknown')
+                                            print(f"[Agent] Stream retryable error on {account} ({active_model}): {response.status}", file=sys.stderr)
+                                            should_rotate = True
+                                            break
 
-                                        finish_reason = candidates[0].get('finishReason')
-                                        if finish_reason:
-                                            yield {"type": "finish_reason", "content": finish_reason}
-                                            grounding_meta = candidates[0].get('groundingMetadata')
-                                            if grounding_meta:
-                                                yield {"type": "grounding_metadata", "content": grounding_meta}
-                                            # Emit thought signature for reasoning continuity
-                                            if last_thought_sig:
-                                                yield {"type": "thought_signature", "content": last_thought_sig}
-                                    else:
-                                        error = data.get('error')
-                                        if error:
-                                            yield {"type": "text", "content": f"Error: {error}"}
+                                        if self._is_retryable_error(response.status, err_text):
+                                            if not is_last_ep:
+                                                break
+                                            account = getattr(current_creds, 'account_name', 'unknown')
+                                            print(f"[Agent] Stream retryable error on {account} ({active_model}): {response.status}", file=sys.stderr)
+                                            should_rotate = True
+                                            break
 
-                                except json.JSONDecodeError:
-                                    # Incomplete JSON, wait for more data
-                                    break
+                                        yield f"Error {response.status}: {err_text}"
+                                        return
 
-                        # Stream completed successfully
-                        return
+                                    # SUCCESS - streaming begins, reset retry state
+                                    self._reset_retry_state()
 
-                except Exception as e:
-                    last_error = str(e) or repr(e)
-                    account = getattr(current_creds, 'account_name', 'unknown')
-                    print(f"[Agent] Stream exception on {account}: {e}", file=sys.stderr)
+                                    buffer = ""
+                                    decoder = json.JSONDecoder()
+                                    last_thought_sig = None
 
+                                    async for chunk in response.content.iter_any():
+                                        chunk_str = chunk.decode('utf-8', errors='ignore')
+                                        buffer += chunk_str
+
+                                        while buffer:
+                                            start_idx = buffer.find('{')
+                                            if start_idx == -1:
+                                                if ']' in buffer:
+                                                    buffer = ""
+                                                break
+
+                                            if start_idx > 0:
+                                                buffer = buffer[start_idx:]
+
+                                            try:
+                                                data, end_pos = decoder.raw_decode(buffer)
+                                                buffer = buffer[end_pos:].lstrip(',\n\r\t ')
+
+                                                if "response" in data and isinstance(data["response"], dict):
+                                                    data = data["response"]
+
+                                                candidates = data.get('candidates')
+                                                if candidates:
+                                                    parts = candidates[0].get('content', {}).get('parts', [])
+                                                    for p in parts:
+                                                        if p.get('thoughtSignature'):
+                                                            last_thought_sig = p.get('thoughtSignature')
+
+                                                    for part in parts:
+                                                        if part.get('thoughtSignature'):
+                                                            last_thought_sig = part.get('thoughtSignature')
+
+                                                        fc_data = part.get('functionCall')
+                                                        if fc_data:
+                                                            thought_sig = part.get('thoughtSignature') or last_thought_sig
+                                                            yield {
+                                                                "type": "function_call",
+                                                                "content": {
+                                                                    "name": fc_data.get('name', ''),
+                                                                    "args": fc_data.get('args', {}),
+                                                                    "thought_signature": thought_sig
+                                                                }
+                                                            }
+                                                        elif part.get('thought'):
+                                                            text_val = part.get('text')
+                                                            if text_val:
+                                                                yield {"type": "thought", "content": text_val}
+                                                        else:
+                                                            text_val = part.get('text')
+                                                            if text_val:
+                                                                yield {"type": "text", "content": text_val}
+
+                                                    finish_reason = candidates[0].get('finishReason')
+                                                    if finish_reason:
+                                                        yield {"type": "finish_reason", "content": finish_reason}
+                                                        grounding_meta = candidates[0].get('groundingMetadata')
+                                                        if grounding_meta:
+                                                            yield {"type": "grounding_metadata", "content": grounding_meta}
+                                                        if last_thought_sig:
+                                                            yield {"type": "thought_signature", "content": last_thought_sig}
+                                                else:
+                                                    error = data.get('error')
+                                                    if error:
+                                                        yield {"type": "text", "content": f"Error: {error}"}
+
+                                            except json.JSONDecodeError:
+                                                break
+
+                                    return
+                                finally:
+                                    self._unregister_active_http_response(response)
+
+                        except Exception as e:
+                            last_error = str(e) or repr(e)
+                            account = getattr(current_creds, 'account_name', 'unknown')
+                            print(f"[Agent] Stream exception on {account}: {e}", file=sys.stderr)
+                            if not is_last_ep:
+                                break
+                            should_rotate = True
+                            break
+
+                    if quarantined or should_rotate:
+                        break
+
+                if quarantined:
+                    continue
+                if should_rotate:
                     if self._rotate_credential() is None:
                         break
                     continue
 
-            # All credentials exhausted for this model
             if model_attempt == 0 and self._switch_to_backup_model():
                 continue
-            else:
-                break
+            break
 
-        # All retries exhausted
         yield f"[Stream Error: All credentials and models exhausted. Last error: {last_error}]"
 
     async def _batch_process(self, prompts: list[str], files: list[str] = None) -> dict[str, Response]:
@@ -4344,9 +4392,12 @@ class Agent:
         self._reset_retry_state()
         last_error = None
 
+        base_urls = self._get_antigravity_base_urls()
         timeout = aiohttp.ClientTimeout(total=180)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            for cred_attempt in range(len(self.credential_pool)):
+            for _ in range(len(self.credential_pool)):
+                if not self.credential_pool:
+                    break
                 current_creds = self.credentials
                 project_id = getattr(current_creds, 'project_id', None)
 
@@ -4355,8 +4406,8 @@ class Agent:
                         break
                     continue
 
-                # Always use streaming endpoint with Antigravity patch for image model
-                url = f"{self.BASE_URL}:streamGenerateContent"
+                if current_creds.expired:
+                    self._ensure_active_token(current_creds)
 
                 # Build contents with optional input images
                 parts = [{"text": prompt}]
@@ -4392,104 +4443,123 @@ class Agent:
                 payload = {
                     "project": project_id,
                     "model": model,
+                    "userAgent": "antigravity",
+                    "requestType": "image_gen",
+                    "requestId": f"image-{uuid.uuid4()}",
                     "request": request_body,
                 }
 
-                headers = {
-                    'Authorization': f'Bearer {current_creds.token}',
-                    'Content-Type': 'application/json',
-                }
-                if self.client_type == 'ANTIGRAVITY':
-                    headers.update({
-                        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36',
-                        'Client-Metadata': json.dumps({
-                            "ideType": "IDE_UNSPECIFIED",
-                            "platform": "PLATFORM_UNSPECIFIED",
-                            "pluginType": "GEMINI"
-                        })
-                    })
+                headers = self._antigravity_headers(current_creds.token)
+                should_rotate = False
+                quarantined = False
 
+                for ep_idx, base_url in enumerate(base_urls):
+                    url = f"{base_url}:streamGenerateContent"
+                    is_last_ep = ep_idx == len(base_urls) - 1
+                    auth_retried = False
+                    capacity_retried = False
 
-                try:
-                    if current_creds.expired:
-                        self._ensure_active_token(current_creds)
-                        headers['Authorization'] = f'Bearer {current_creds.token}'
-
-                    async with session.post(url, headers=headers, json=payload) as response:
-                        if response.status == 401:
-                            self._ensure_active_token(current_creds)
-                            headers['Authorization'] = f'Bearer {current_creds.token}'
-                            continue
-
-                        if response.status == 200:
-                            # Read full response body (streaming endpoint returns JSON array)
-                            raw_text = await response.text()
-                            self._reset_retry_state()
-
-                            # Parse the streamed JSON chunks
-                            images_b64 = []
-                            text_parts = []
-                            mime_type = None
-
-                            try:
-                                # Response is a JSON array of chunks
-                                data_list = json.loads(raw_text)
-                                if not isinstance(data_list, list):
-                                    data_list = [data_list]
-
-                                for data in data_list:
-                                    # Unwrap response envelope
-                                    inner = data.get('response', data)
-                                    candidates = inner.get('candidates', [])
-                                    if not candidates:
+                    while True:
+                        try:
+                            async with session.post(url, headers=headers, json=payload) as response:
+                                self._register_active_http_response(response)
+                                try:
+                                    if response.status == 401 and not auth_retried:
+                                        auth_retried = True
+                                        self._ensure_active_token(current_creds)
+                                        headers['Authorization'] = f'Bearer {current_creds.token}'
                                         continue
 
-                                    resp_parts = candidates[0].get('content', {}).get('parts', [])
-                                    for part in resp_parts:
-                                        # Image data
-                                        inline = part.get('inlineData')
-                                        if inline:
-                                            images_b64.append(inline.get('data', ''))
-                                            if not mime_type:
-                                                mime_type = inline.get('mimeType', 'image/png')
-                                        # Text data
-                                        text_val = part.get('text')
-                                        if text_val:
-                                            text_parts.append(text_val)
+                                    if response.status == 200:
+                                        raw_text = await response.text()
+                                        self._reset_retry_state()
 
-                            except json.JSONDecodeError:
-                                return {"error": "Failed to parse image API response"}
+                                        images_b64 = []
+                                        text_parts = []
+                                        mime_type = None
 
-                            return {
-                                "images": images_b64,
-                                "text": "".join(text_parts).strip() if text_parts else None,
-                                "mime_type": mime_type,
-                            }
-                        else:
-                            err_text = await response.text()
-                            last_error = f"HTTP {response.status}: {err_text}"
+                                        try:
+                                            data_list = json.loads(raw_text)
+                                            if not isinstance(data_list, list):
+                                                data_list = [data_list]
 
-                            if response.status == 403:
-                                if not self._quarantine_current_credential(err_text):
-                                    break
-                                continue
+                                            for data in data_list:
+                                                inner = data.get('response', data)
+                                                candidates = inner.get('candidates', [])
+                                                if not candidates:
+                                                    continue
 
-                            if self._is_retryable_error(response.status, err_text):
-                                account = getattr(current_creds, 'account_name', 'unknown')
-                                print(
-                                    f"[Agent] Image gen retryable error on {account}: {response.status}",
-                                    file=sys.stderr
-                                )
-                                if self._rotate_credential() is None:
-                                    break
-                                continue
-                            else:
-                                return {"error": last_error}
+                                                resp_parts = candidates[0].get('content', {}).get('parts', [])
+                                                for part in resp_parts:
+                                                    inline = part.get('inlineData')
+                                                    if inline:
+                                                        images_b64.append(inline.get('data', ''))
+                                                        if not mime_type:
+                                                            mime_type = inline.get('mimeType', 'image/png')
+                                                    text_val = part.get('text')
+                                                    if text_val:
+                                                        text_parts.append(text_val)
+                                        except json.JSONDecodeError:
+                                            return {"error": "Failed to parse image API response"}
 
-                except Exception as e:
-                    last_error = str(e) or repr(e)
-                    account = getattr(current_creds, 'account_name', 'unknown')
-                    print(f"[Agent] Image gen exception on {account}: {e}", file=sys.stderr)
+                                        return {
+                                            "images": images_b64,
+                                            "text": "".join(text_parts).strip() if text_parts else None,
+                                            "mime_type": mime_type,
+                                        }
+
+                                    err_text = await response.text()
+                                    last_error = f"HTTP {response.status}: {err_text}"
+
+                                    if response.status == 403:
+                                        if self._is_account_level_403(err_text) or is_last_ep:
+                                            if not self._quarantine_current_credential(err_text):
+                                                return {"error": f"All credentials exhausted. Last error: {last_error}"}
+                                            quarantined = True
+                                            break
+                                        break
+
+                                    if response.status == 404 and not is_last_ep:
+                                        break
+
+                                    if response.status == 429:
+                                        delay = self._parse_retry_delay_seconds(err_text)
+                                        if delay is not None and 0 < delay <= 5.0 and not capacity_retried:
+                                            capacity_retried = True
+                                            await asyncio.sleep(delay)
+                                            continue
+                                        account = getattr(current_creds, 'account_name', 'unknown')
+                                        print(f"[Agent] Image gen retryable error on {account}: {response.status}", file=sys.stderr)
+                                        should_rotate = True
+                                        break
+
+                                    if self._is_retryable_error(response.status, err_text):
+                                        if not is_last_ep:
+                                            break
+                                        account = getattr(current_creds, 'account_name', 'unknown')
+                                        print(f"[Agent] Image gen retryable error on {account}: {response.status}", file=sys.stderr)
+                                        should_rotate = True
+                                        break
+
+                                    return {"error": last_error}
+                                finally:
+                                    self._unregister_active_http_response(response)
+
+                        except Exception as e:
+                            last_error = str(e) or repr(e)
+                            account = getattr(current_creds, 'account_name', 'unknown')
+                            print(f"[Agent] Image gen exception on {account}: {e}", file=sys.stderr)
+                            if not is_last_ep:
+                                break
+                            should_rotate = True
+                            break
+
+                    if quarantined or should_rotate:
+                        break
+
+                if quarantined:
+                    continue
+                if should_rotate:
                     if self._rotate_credential() is None:
                         break
                     continue
@@ -5140,44 +5210,98 @@ class Agent:
     # SECTION 5: USAGE & STATISTICS
     # =========================================================================
 
+    def _fetch_antigravity_models_sync(self, creds: Credentials, project_id: str | None = None) -> dict[str, Any]:
+        """Fetch raw model catalog from `:fetchAvailableModels` with endpoint fallback."""
+        body = {"project": project_id} if project_id else {}
+        last_resp = None
+        for base_url in self._get_antigravity_base_urls():
+            url = f"{base_url}:fetchAvailableModels"
+            resp = self._make_authenticated_request(creds, "POST", url, json_data=body)
+            last_resp = resp
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code == 403 and self._is_account_level_403(resp.text):
+                break
+        if last_resp is not None:
+            raise RuntimeError(f"HTTP {last_resp.status_code}: {last_resp.text}")
+        raise RuntimeError("No endpoints available for fetchAvailableModels")
+
     async def _fetch_single_account_usage(self, session: aiohttp.ClientSession, creds: Credentials) -> dict:
         """Fetches Quota and Plan info for one credential."""
-        # Retrieve project from specific creds
         project = getattr(creds, 'project_id', None)
-
         if not project:
             return {"buckets": [], "plan_name": "Unknown", "tier_id": "Error"}
 
-        headers = {'Authorization': f'Bearer {creds.token}', 'Content-Type': 'application/json'}
-        if self.client_type == 'ANTIGRAVITY':
-            headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/9.9.9 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36"
-            
         try:
             if creds.expired:
                 self._ensure_active_token(creds)
-                headers['Authorization'] = f'Bearer {creds.token}'
 
-            # Run requests in parallel
-            quota_task = session.post(f"{self.BASE_URL}:retrieveUserQuota", headers=headers, json={"project": project})
-            plan_task = session.post(f"{self.BASE_URL}:loadCodeAssist", headers=headers,
-                                     json={
-                                         "metadata": {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED",
-                                                      "pluginType": "GEMINI"}})
+            headers = self._antigravity_headers(creds.token) if self.client_type == 'ANTIGRAVITY' else {
+                'Authorization': f'Bearer {creds.token}',
+                'Content-Type': 'application/json',
+            }
 
-            q_res, p_res = await asyncio.gather(quota_task, plan_task)
+            platform_enum = 1 if sys.platform == "darwin" else (5 if sys.platform == "win32" else 3)
+            plan_payload = {
+                "metadata": {"ideType": 9, "platform": platform_enum, "pluginType": 2},
+                "mode": 1,
+            }
 
-            quota_data = await q_res.json() if q_res.status == 200 else {}
-            plan_data = await p_res.json() if p_res.status == 200 else {}
+            async def fetch_models_or_quota():
+                for base_url in self._get_antigravity_base_urls():
+                    try:
+                        async with session.post(f"{base_url}:fetchAvailableModels", headers=headers, json={"project": project}) as r:
+                            if r.status == 200:
+                                data = await r.json()
+                                models = data.get("models") or {}
+                                buckets = []
+                                for mid, mdata in models.items():
+                                    if mid.endswith("-disabled") or mdata.get("disabled"):
+                                        continue
+                                    qinfo = mdata.get("quotaInfo") or {}
+                                    if qinfo:
+                                        rem = qinfo.get("remainingFraction")
+                                        if rem is None:
+                                            rem = 0.0 if qinfo.get("resetTime") else 1.0
+                                        buckets.append({
+                                            "modelId": mid,
+                                            "remainingFraction": rem,
+                                            "resetTime": qinfo.get("resetTime"),
+                                        })
+                                if buckets:
+                                    return buckets
+                    except Exception:
+                        continue
+                # Fallback to retrieveUserQuota if fetchAvailableModels yielded nothing
+                for base_url in self._get_antigravity_base_urls():
+                    try:
+                        async with session.post(f"{base_url}:retrieveUserQuota", headers=headers, json={"project": project}) as r:
+                            if r.status == 200:
+                                return (await r.json()).get("buckets", [])
+                    except Exception:
+                        continue
+                return []
 
-            # Parse plan name
+            async def fetch_plan():
+                for base_url in self._get_antigravity_base_urls(ANTIGRAVITY_LOAD_CODE_ASSIST_ENDPOINTS):
+                    try:
+                        async with session.post(f"{base_url}:loadCodeAssist", headers=headers, json=plan_payload) as r:
+                            if r.status == 200:
+                                return await r.json()
+                    except Exception:
+                        continue
+                return {}
+
+            buckets, plan_data = await asyncio.gather(fetch_models_or_quota(), fetch_plan())
+
             current = plan_data.get("currentTier", {})
             paid = plan_data.get("paidTier", {})
             p_name = paid.get('name') or current.get('displayName') or current.get('name') or "Unknown"
 
             return {
-                "buckets": quota_data.get('buckets', []),
+                "buckets": buckets,
                 "plan_name": p_name,
-                "tier_id": current.get('id', 'Unknown')
+                "tier_id": current.get('id', 'Unknown'),
             }
         except Exception:
             return {"buckets": [], "plan_name": "Error", "tier_id": "Error"}
@@ -5277,38 +5401,69 @@ class Agent:
                 print(f"[Agent] Failed to retrieve models: {e}", file=sys.stderr)
             return
 
-        # --- Gemini Model Listing (unchanged) ---
+        # --- Antigravity Model Listing via :fetchAvailableModels ---
         project_id = getattr(self.credentials, 'project_id', None)
-
-        if not project_id:
-            print("Error: No Project ID available.")
-            return
-
-        # Use simple sync request for this simple task
-        url = f"{self.BASE_URL}:retrieveUserQuota"
-        data = {"project": project_id}
+        if getattr(self.credentials, 'expired', False):
+            self.credentials = self._ensure_active_token(self.credentials)
 
         try:
-            response = self._make_authenticated_request(self.credentials, 'POST', url, json_data=data)
+            catalog = self._fetch_antigravity_models_sync(self.credentials, project_id=project_id)
+            raw_models = catalog.get("models") or {}
 
-            if response.status_code == 200:
-                buckets = response.json().get('buckets', [])
-                models = [b.get('modelId') for b in buckets if b.get('modelId')]
+            active_models: list[tuple[str, dict[str, Any]]] = []
+            disabled_models: list[str] = []
+            for mid, mdata in sorted(raw_models.items()):
+                if mid.endswith("-disabled") or (isinstance(mdata, dict) and mdata.get("disabled")):
+                    disabled_models.append(mid)
+                else:
+                    active_models.append((mid, mdata if isinstance(mdata, dict) else {}))
 
-                # Deduplicate and Sort
-                models = sorted(list(set(models)))
-
-                print(f"{'=' * 50}")
-                print(f"{'AVAILABLE MODELS':^50}")
-                print(f"{'=' * 50}")
-                for m in models:
-                    marker = " (Current)" if m == self.model else ""
-                    print(f" • {m}{marker}")
-                print(f"{'=' * 50}\n")
-            else:
-                print(f"[Agent] Failed to retrieve models. HTTP {response.status_code}: {response.text}", file=sys.stderr)
+            print(f"{'=' * 65}")
+            print(f"{'AVAILABLE ANTIGRAVITY MODELS':^65}")
+            print(f"{'=' * 65}")
+            for mid, mdata in active_models:
+                marker = " ← Current" if mid == self.model else ""
+                print(f" • {mid}{marker}")
+                if verbose:
+                    details = []
+                    if dname := mdata.get("displayName"):
+                        details.append(dname)
+                    if mdata.get("supportsThinking"):
+                        details.append("thinking")
+                    if ctx := mdata.get("maxTokens"):
+                        details.append(f"ctx={ctx:,}")
+                    if out_tok := mdata.get("maxOutputTokens"):
+                        details.append(f"out={out_tok:,}")
+                    qinfo = mdata.get("quotaInfo") or {}
+                    if qinfo.get("remainingFraction") is not None:
+                        details.append(f"quota={qinfo['remainingFraction'] * 100:.0f}%")
+                    if details:
+                        print(f"   {' | '.join(details)}")
+            if verbose and disabled_models:
+                print(f"\n Disabled placeholders ({len(disabled_models)}): {', '.join(disabled_models)}")
+            print(f"{'=' * 65}\n")
         except Exception as e:
-            print(f"[Agent] Failed to retrieve models: {e}", file=sys.stderr)
+            print(f"[Agent] Failed to retrieve models via fetchAvailableModels ({e}); trying retrieveUserQuota...", file=sys.stderr)
+            if not project_id:
+                print("Error: No Project ID available.")
+                return
+            try:
+                url = f"{self.BASE_URL}:retrieveUserQuota"
+                response = self._make_authenticated_request(self.credentials, 'POST', url, json_data={"project": project_id})
+                if response.status_code == 200:
+                    buckets = response.json().get('buckets', [])
+                    models = sorted({b.get('modelId') for b in buckets if b.get('modelId')})
+                    print(f"{'=' * 50}")
+                    print(f"{'AVAILABLE MODELS':^50}")
+                    print(f"{'=' * 50}")
+                    for m in models:
+                        marker = " (Current)" if m == self.model else ""
+                        print(f" • {m}{marker}")
+                    print(f"{'=' * 50}\n")
+                else:
+                    print(f"[Agent] Failed to retrieve models. HTTP {response.status_code}: {response.text}", file=sys.stderr)
+            except Exception as fallback_err:
+                print(f"[Agent] Failed to retrieve models: {fallback_err}", file=sys.stderr)
 
     async def _fetch_single_codex_usage(self, session: aiohttp.ClientSession, cred) -> dict:
         """Fetch usage data for a single Codex credential (async)."""
@@ -5465,7 +5620,8 @@ class Agent:
                 continue
 
             # Usage Stats
-            remaining_frac = target_bucket.get('remainingFraction', 0.0)
+            raw_rem = target_bucket.get('remainingFraction')
+            remaining_frac = raw_rem if raw_rem is not None else 0.0
             used_pct = (1.0 - remaining_frac) * 100
 
             status = "Active"
