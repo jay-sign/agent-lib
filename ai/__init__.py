@@ -524,16 +524,6 @@ class ImageResponse(BaseModel):
 # Configuration & Constants
 # -----------------------------------------------------------------------------
 CLIENT_CONFIGS = {
-    "GEMINI-CLI": {
-        "id": "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
-        "secret": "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",
-        "creds_folder": "gemini-cli",
-        "scopes": [
-            "https://www.googleapis.com/auth/cloud-platform",
-            "https://www.googleapis.com/auth/userinfo.email",
-            "https://www.googleapis.com/auth/userinfo.profile",
-        ]
-    },
     "ANTIGRAVITY": {
         "id": "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
         "secret": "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",
@@ -559,11 +549,6 @@ BACKUP_MODELS = {
     "ANTIGRAVITY": {
         "gemini-3.1-pro-high": "gemini-3-flash",
         # gemini-3-flash has no backup
-    },
-    "GEMINI-CLI": {
-        "gemini-3.1-pro-preview": "gemini-3-flash-preview",
-        "gemini-3.1-pro-preview_vertex": "gemini-3-flash-preview"
-        # gemini-3-flash-preview has no backup
     }
 }
 
@@ -1695,36 +1680,13 @@ class Agent:
             model (str): The model identifier to use. Availability depends on the `client_type`.
                          Use `agent.show_available_models()` to see the valid list for your client.
             prompts_dir (str): Directory where context/system prompt files are stored.
-            client_type (str): The client emulation mode ('ANTIGRAVITY' or 'GEMINI-CLI' or 'CODEX').
+            client_type (str): The client emulation mode ('ANTIGRAVITY' or 'CODEX').
             primary_account (str | Path | None): Preferred credential to use as the initial active account.
             Accepted forms:
                 - Email string (e.g. "user@gmail.com")
                 - Filename (e.g. "user@gmail.com.json")
                 - Absolute or relative Path to a credential JSON file
         """
-
-        # TODO:
-        # The ANTIGRAVITY client currently triggers a Terms-of-Service violation
-        # on the Cloud Code API. After some usage time the API may return:
-        #
-        #   HTTP 403 PERMISSION_DENIED
-        #   reason: "TOS_VIOLATION"
-        #   domain: "cloudcode-pa.googleapis.com"
-        #
-        # This disables the service for the affected Google account until a manual
-        # appeal is submitted. To prevent users from accidentally getting their
-        # accounts restricted, ANTIGRAVITY is temporarily disabled until the
-        # underlying issue is investigated and resolved.
-
-        # if client_type.upper() == "ANTIGRAVITY":
-        #     raise RuntimeError(
-        #         "The ANTIGRAVITY client is temporarily disabled.\n"
-        #         "Using it may trigger a Google Cloud Code API TOS_VIOLATION\n"
-        #         "which disables the service for your account (HTTP 403).\n"
-        #         "Please use one of the supported clients instead:\n"
-        #         "  - GEMINI-CLI\n"
-        #         "  - CODEX"
-        #     )
 
         self.name: str | None = None # Auto-set by with_context() (e.g. "coder.md" / "coder.txt" → "coder"). Used as key in Agent.parallel() results.
         self.model = model
@@ -1734,10 +1696,6 @@ class Agent:
 
         # Default Configuration
         self.system_prompt: str = "You are a helpful assistant."
-        self._api_tools: list[dict[str, Any]] = [  # Built-in API tools
-            {"googleSearch": {}},
-            {"urlContext": {}},
-        ]
         self.response_format: Any | None = None
         self.codex_reasoning_effort: str = "medium"  # Codex only: low/medium/high/xhigh
 
@@ -1761,6 +1719,8 @@ class Agent:
 
         # 1. Setup Client Configuration
         self.client_type = client_type.upper()
+        if self.client_type == "GEMINI-CLI":
+            raise ValueError("client_type 'GEMINI-CLI' is retired and no longer supported. Use 'ANTIGRAVITY' or 'CODEX'.")
         if self.client_type not in CLIENT_CONFIGS:
             raise ValueError(f"Invalid client_type. Must be one of {list(CLIENT_CONFIGS.keys())}")
 
@@ -1875,7 +1835,6 @@ class Agent:
         clone.name = name if name is not None else self.name
         clone.data = self.data
         clone.system_prompt = self.system_prompt
-        clone._api_tools = [d.copy() for d in self._api_tools]
         clone.response_format = self.response_format
         clone.codex_reasoning_effort = self.codex_reasoning_effort
         clone.safety_settings = [d.copy() for d in self.safety_settings]
@@ -2931,7 +2890,7 @@ class Agent:
 
         onboard_req = {"tierId": tier_id, "metadata": metadata}
 
-        # NOTE: GEMINI-CLI Free tier usually forbids sending project ID during onboarding
+        # Free tier usually forbids sending project ID during onboarding
         if tier_id != 'free-tier' and env_project:
             onboard_req["cloudaicompanionProject"] = env_project
             onboard_req["metadata"]["duetProject"] = env_project
@@ -3018,26 +2977,12 @@ class Agent:
         return new_agent
 
     def _build_tools_payload(self) -> list[dict[str, Any]]:
-        """
-        Build the tools array for the API request.
-        Combines built-in API tools with user-defined tools.
-
-        Note: Default API tools (googleSearch, urlContext) are only
-        included for GEMINI-CLI client, not ANTIGRAVITY.
-        """
-        tools = []
-
-        # Only include default API tools for GEMINI-CLI
-        if self.client_type == "GEMINI-CLI":
-            tools = self._api_tools.copy()
-
-        # Add tool declarations from ToolKit (for all clients)
+        """Build the tools array for the API request from ToolKit declarations."""
         if self.tools._declarations:
-            tools.append({
+            return [{
                 "functionDeclarations": self.tools._declarations
-            })
-
-        return tools
+            }]
+        return []
 
 
     # =========================================================================
@@ -3710,9 +3655,6 @@ class Agent:
                             "pluginType": "GEMINI"
                         })
                     })
-                elif self.client_type == 'GEMINI-CLI':
-                    # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{active_model} (win32; x64; terminal)'
-                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
 
                 # Execute Request with retry logic
@@ -3881,9 +3823,6 @@ class Agent:
                             "pluginType": "GEMINI"
                         })
                     })
-                elif self.client_type == 'GEMINI-CLI':
-                    # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{active_model} (win32; x64; terminal)'
-                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
 
                 try:
@@ -4137,9 +4076,6 @@ class Agent:
                             "pluginType": "GEMINI"
                         })
                     })
-                elif self.client_type == 'GEMINI-CLI':
-                    # headers['User-Agent'] = f'GeminiCLI/0.34.0-nightly.20260304.28af4e127/{model} (win32; x64)'
-                    headers['User-Agent'] = f'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36'
 
 
                 try:

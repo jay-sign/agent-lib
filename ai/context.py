@@ -181,7 +181,6 @@ def _make_summarizer(agent: Agent) -> Agent:
         "You are a precise context compressor. Preserve important facts, decisions, "
         "identifiers, code, paths, URLs, and unresolved work. Do not invent details."
     )
-    summarizer._api_tools = []
     summarizer.tools.clear()
     summarizer.response_format = None
     summarizer.context.enabled = False  # never recursively compress a summary request
