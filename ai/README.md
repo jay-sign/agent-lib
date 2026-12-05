@@ -1,6 +1,6 @@
 # AI Agent
 
-A pragmatic Python agent client for the Codex and Antigravity providers. It offers single-turn and conversational calls, streaming, Python tool calling, structured output, file inputs, image generation, parallel work, and automatic context compression.
+A pragmatic Python agent client that defaults to **zero-credential Gemini Web (`GEMINI-WEB`)** out of the box (serving `4 Hydrogen` anonymously via `Auto`), alongside optional `CODEX` and `ANTIGRAVITY` backends. It offers single-turn and conversational calls, streaming, Python tool calling, structured output, file inputs, image generation, parallel work, and automatic context compression.
 
 
 ## What you can build
@@ -11,7 +11,7 @@ A pragmatic Python agent client for the Codex and Antigravity providers. It offe
 - Typed JSON responses with Pydantic
 - Streaming interfaces, multimodal prompts, image generation, and parallel jobs
 
-## Install and authenticate
+## Install and models
 
 The package lives in the `ai/` directory. From its parent directory, install its runtime dependencies:
 
@@ -19,19 +19,50 @@ The package lives in the `ai/` directory. From its parent directory, install its
 pip install aiohttp requests pydantic google-auth
 ```
 
-Choose a provider, then run its bundled browser-based authentication flow:
+By default, `Agent()` uses `client_type="GEMINI-WEB"` and `model="auto"` with **zero credentials required**:
+
+```python
+from ai import Agent
+
+# Zero credentials required (defaults to GEMINI-WEB Auto -> 4 Hydrogen)
+agent = Agent()
+response = agent.ask("Explain event sourcing in three bullets.")
+if response.ok:
+    print(response.text)
+else:
+    print(response.error)
+```
+
+### Gemini Web Model Hierarchy (`GEMINI-WEB`)
+
+Gemini Web exposes the **Gemini 4 series** above legacy Gemini 3 / 3.5 fallback models:
+
+| Tier | Aliases | Notes |
+| --- | --- | --- |
+| **4 Carbon** | `carbon`, `4-carbon`, `ultra`, `code`, `complex`, `max` | Code & complex work (`Requires Login`; uses `4 Hydrogen` anonymously) |
+| **4 Neon** | `neon`, `4-neon`, `pro`, `thinking`, `reasoning`, `deep` | Deeper analysis (`Requires Login`; uses `4 Hydrogen` anonymously) |
+| **4 Hydrogen** | `hydrogen`, `4-hydrogen`, `fast`, `everyday` | Fast everyday 4-series tier (outperforms Gemini 3 / 3.5; available anonymously) |
+| **Auto** | `auto` *(default)*, `default` | Adapts dynamically (`4 Hydrogen` anonymously) |
+| **3.5 Flash-Lite** | `3.5-flash-lite`, `flash-lite`, `lite`, `flash` | Legacy lightweight / quota fallback below Gemini 4 |
+
+Run `agent.show_available_models()` to check live model availability (`verbose=True` prints the internal routing table).
+
+### Optional provider authentication
+
+You can optionally configure cookies for login-gated Gemini Web tiers (`4 Neon`, `4 Carbon`, `generate_image()`), or switch `client_type` to `CODEX` / `ANTIGRAVITY`:
 
 ```bash
-# Codex
+# Gemini Web cookies (optional)
+python ai/auth/gemini_web_auth.py
+
+# Codex (OpenAI OAuth)
 python ai/auth/codex_auth.py
 
-# Antigravity
+# Antigravity (Google OAuth)
 python ai/auth/antigravity_auth.py
 ```
 
-Credentials are saved under `ai/.credentials/codex/` or `ai/.credentials/antigravity/`. Keep these directories private; they contain refresh tokens and should never be committed.
-
-Create the agent with the matching `client_type`. Codex users should set a Codex model explicitly because the class default targets the other supported provider. Call `agent.show_available_models()` after signing in to see the model IDs available to your account.
+Credentials are saved under `ai/.credentials/{gemini_web,codex,antigravity}/`. Keep `.credentials/` private and never commit it.
 
 ```python
 from ai import Agent
@@ -39,20 +70,14 @@ from ai import Agent
 # Codex
 agent = Agent(
     client_type="CODEX",
-    model="gpt-5.6-terra",
+    model="gpt-6.2-sol",
 )
 
-# Or Antigravity
+# Antigravity
 agent = Agent(
     client_type="ANTIGRAVITY",
     model="gemini-3.8-flash-high",
 )
-
-response = agent.ask("Explain event sourcing in three bullets.")
-if response.ok:
-    print(response.text)
-else:
-    print(response.error)
 ```
 
 ## Core usage
@@ -302,9 +327,10 @@ Credentials are automatically refreshed and the agent can rotate through multipl
 
 ```text
 ai/
-├── __init__.py          # Agent, sessions, responses, tool framework
+├── __init__.py          # Unified Agent, sessions, responses, tool framework
+├── gemini_web.py        # Default GEMINI-WEB transport, uploads & model routing
 ├── context.py           # Context compression and statistics
-├── auth/                # Provider authentication scripts
+├── auth/                # Provider authentication scripts (gemini_web optional)
 ├── tools/               # Optional reusable tool collections
 └── .credentials/        # Provider credentials (do not commit)
 ```

@@ -15,10 +15,12 @@ import base64
 import mimetypes
 import inspect
 import threading
+import types
 import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import AsyncGenerator, Callable, Iterator
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Union, get_type_hints, get_origin, get_args
 from pathlib import Path
@@ -29,6 +31,13 @@ from pydantic import BaseModel, Field, PrivateAttr
 from pydantic_core import PydanticUndefined
 
 from .context import ContextManager
+from .auth.gemini_web_auth import (
+    GeminiWebCredential,
+    load as _load_web_creds,
+    parse_cookies as _parse_web_cookies,
+)
+from . import gemini_web as _gw
+from .gemini_web import MODELS, MODEL_TIERS
 
 
 # -----------------------------------------------------------------------------
@@ -71,6 +80,15 @@ def _parse_json_text(text: str | None) -> dict[str, Any] | list[Any] | None:
     try:
         return json.loads(json_str)
     except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        for ch in ("{", "["):
+            idx = json_str.find(ch)
+            if idx != -1:
+                try:
+                    obj, _ = decoder.raw_decode(json_str[idx:])
+                    return obj
+                except json.JSONDecodeError:
+                    pass
         return None
 
 
@@ -221,14 +239,23 @@ class ToolResponse(BaseModel):
             }
         }
 
+    def to_text(self) -> str:
+        """Render tool output as compact text for prompt-level tool protocols."""
+        if isinstance(self.output, (dict, list)):
+            return json.dumps(self.output, ensure_ascii=False, default=str)
+        return str(self.output)
+
     def to_parts(self, agent: Agent) -> list[dict[str, Any]]:
         """Convert to API parts format with multimodal file data."""
         parts = [self.to_part()]
 
         # Add file parts for multimodal responses
         for fpath in self.files:
-            file_part = agent._process_file(fpath)
-            parts.append(file_part)
+            if getattr(agent, "client_type", "") == "GEMINI-WEB":
+                parts.append({"inlineFilePath": str(fpath)})
+            else:
+                file_part = agent._process_file(fpath)
+                parts.append(file_part)
 
         return parts
 
@@ -237,6 +264,7 @@ class GroundingChunk(BaseModel):
     """A source chunk from Google Search grounding."""
     uri: str | None = None
     title: str | None = None
+    snippet: str | None = None
 
 
 class GroundingSupport(BaseModel):
@@ -284,6 +312,14 @@ class GroundingMetadata(BaseModel):
         return text
 
 
+@dataclass
+class SearchResult:
+    """Grounded search source metadata returned by Gemini Web."""
+    title: str = ""
+    snippet: str = ""
+    url: str = ""
+
+
 class Response(BaseModel):
     """
     Standardized response object for the Agent.
@@ -304,9 +340,20 @@ class Response(BaseModel):
     thought_signature: str | None = None
     grounding_metadata: GroundingMetadata | None = None
 
+    # Optional Gemini Web metadata
+    conversation_id: str = ""
+    response_id: str = ""
+    choice_id: str = ""
+    model_badge: str | None = None
+    banner: str | None = None
+    sources: list[SearchResult] = Field(default_factory=list)
+    image_urls: list[str] = Field(default_factory=list)
+    code_blocks: dict[str, Any] = Field(default_factory=dict)
+
     # Private runtime state for tool handling (not serialized)
     _trace: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     _agent: Any = PrivateAttr(default=None)
+    _web_state: Any = PrivateAttr(default=None)
 
     @property
     def ok(self) -> bool:
@@ -368,6 +415,12 @@ class StreamChunk(BaseModel):
     thought_signature: str | None = None
     codex_reasoning: dict | None = None  # Codex encrypted reasoning item (for trace replay)
 
+    # Optional Gemini Web metadata
+    sources: list[SearchResult] = Field(default_factory=list)
+    image_urls: list[str] = Field(default_factory=list)
+    code_blocks: dict[str, Any] = Field(default_factory=dict)
+    model_badge: str | None = None
+
     @property
     def ok(self) -> bool:
         """True if no error in this chunk."""
@@ -401,9 +454,13 @@ class StreamingResponse:
     _done: bool
     _agent: Any
     _trace: list[dict[str, Any]]
+    _web_state: Any
+    _authoritative_text: str | None
+    _meta: dict[str, Any]
 
     def __init__(self, iterator, on_complete: Callable = None,
-                 agent: Agent = None, trace: list[dict[str, Any]] = None):
+                 agent: Agent = None, trace: list[dict[str, Any]] = None,
+                 web_state: Any = None):
         self._iterator = iterator
         self._on_complete = on_complete
         self._chunks: list[StreamChunk] = []
@@ -411,6 +468,9 @@ class StreamingResponse:
         # Context for tool handling
         self._agent = agent
         self._trace = trace if trace is not None else []
+        self._web_state = web_state
+        self._authoritative_text = None
+        self._meta = {}
 
     def __iter__(self) -> Iterator[StreamChunk]:
         """Iterate over stream chunks, yielding StreamChunk objects."""
@@ -434,6 +494,8 @@ class StreamingResponse:
 
     @property
     def text(self) -> str:
+        if self._authoritative_text is not None:
+            return self._authoritative_text
         return "".join(c.text or "" for c in self._chunks)
 
     @property
@@ -477,6 +539,63 @@ class StreamingResponse:
     def json(self) -> dict[str, Any] | list[Any] | None:
         """Parse accumulated text as JSON, handling markdown code blocks."""
         return _parse_json_text(self.text)
+
+    @property
+    def sources(self) -> list[SearchResult]:
+        for c in reversed(self._chunks):
+            if c.sources:
+                return c.sources
+        return []
+
+    @property
+    def image_urls(self) -> list[str]:
+        for c in reversed(self._chunks):
+            if c.image_urls:
+                return c.image_urls
+        return []
+
+    @property
+    def code_blocks(self) -> dict[str, Any]:
+        for c in reversed(self._chunks):
+            if c.code_blocks:
+                return c.code_blocks
+        return {}
+
+    @property
+    def error(self) -> str | None:
+        for c in reversed(self._chunks):
+            if c.error:
+                return c.error
+        return None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and bool(self._chunks)
+
+    def to_response(self) -> Response:
+        """Materialize this consumed stream as a Response."""
+        last_finish = next((c.finish_reason for c in reversed(self._chunks) if c.finish_reason), None)
+        resp = Response(
+            thought=self.thought or None,
+            text=self.text if self._chunks else None,
+            finish_reason=last_finish,
+            error=self.error,
+            tool_calls=self.tool_calls,
+            thought_signature=self.thought_signature,
+            grounding_metadata=self.grounding_metadata,
+            conversation_id=self._meta.get("conv", ""),
+            response_id=self._meta.get("resp", ""),
+            choice_id=self._meta.get("choice", ""),
+            model_badge=self._meta.get("badge"),
+            banner=self._meta.get("banner"),
+            sources=self.sources,
+            image_urls=self.image_urls,
+            code_blocks=self.code_blocks,
+        )
+        resp._agent = self._agent
+        resp._trace = self._trace
+        resp._web_state = self._web_state
+        return resp
 
 
 class AgentCancelled(Exception):
@@ -524,6 +643,13 @@ class ImageResponse(BaseModel):
 # Configuration & Constants
 # -----------------------------------------------------------------------------
 CLIENT_CONFIGS = {
+    "GEMINI-WEB": {
+        "id": "",
+        "secret": "",
+        "creds_folder": "gemini_web",
+        "scopes": [],
+        "requires_auth": False,
+    },
     "ANTIGRAVITY": {
         "id": "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
         "secret": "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",
@@ -885,9 +1011,10 @@ class ToolKit:
         # Handle typing generics
         origin = get_origin(py_type)
         args = get_args(py_type)
+        union_type = getattr(types, "UnionType", None)
 
-        # Optional[T] = Union[T, None]
-        if origin is Union:
+        # Optional[T] = Union[T, None] or PEP 604 (T | None)
+        if origin is Union or (union_type is not None and origin is union_type):
             # Filter out None types
             non_none_args = [a for a in args if a is not type(None)]
             if len(non_none_args) == 1:
@@ -1261,6 +1388,7 @@ class ToolKit:
         trace = context._trace
         tool_calls = context.tool_calls
         agent = context._agent or self._agent
+        web_state = getattr(context, "_web_state", None)
         is_streaming = isinstance(context, StreamingResponse)
 
         if not agent:
@@ -1278,6 +1406,26 @@ class ToolKit:
         trace.append({"role": "user", "parts": response_parts})
 
         # 2. Return streaming or blocking based on context type
+        if getattr(agent, "client_type", "") == "GEMINI-WEB":
+            tool_text_chunks = [
+                f"[TOOL RESPONSE FOR {r.name or 'tool'}]:\n{r.to_text()}"
+                for r in results
+            ]
+            tool_files: list[str] = []
+            for r in results:
+                tool_files.extend(str(f) for f in r.files)
+            continuation = "\n\n".join(tool_text_chunks)
+            if tool_files:
+                continuation += f"\n\n[Attached {len(tool_files)} file(s) returned by tools.]"
+            return _gw.dispatch_continuation(
+                agent,
+                prompt=continuation,
+                files=tool_files or None,
+                trace=trace,
+                state=web_state,
+                stream=is_streaming,
+            )
+
         if is_streaming:
             return self._respond_stream(trace, agent)
         else:
@@ -1475,6 +1623,35 @@ class AgentSession:
         self._agent = agent
         self.history: list[dict[str, Any]] = []
         self._session_id: str = str(uuid.uuid4())
+        self._web_state: _gw.WebSessionState | None = (
+            _gw.new_web_state(agent)
+            if getattr(agent, "client_type", "") == "GEMINI-WEB"
+            else None
+        )
+        self._last_history_snapshot: list[str] = []
+
+    def _ensure_web_state(self) -> _gw.WebSessionState:
+        if self._web_state is None:
+            self._web_state = _gw.new_web_state(self._agent)
+        return self._web_state
+
+    def _history_needs_replay(self) -> bool:
+        """Detect manual history edits, ContextManager compaction, or repair_history() stubs."""
+        ws = self._ensure_web_state()
+        if not ws.conv_id:
+            return len(self.history) > 0
+        n = ws.synced_history_len
+        if len(self.history) < n:
+            return True
+        current_prefix = [json.dumps(m, sort_keys=True, default=str) for m in self.history[:n]]
+        return current_prefix != self._last_history_snapshot[:n]
+
+    def _sync_snapshot(self) -> None:
+        if self._web_state is not None:
+            self._web_state.synced_history_len = len(self.history)
+        self._last_history_snapshot = [
+            json.dumps(m, sort_keys=True, default=str) for m in self.history
+        ]
 
     def chat(self, prompt: str, files: list[str] = None, stream: bool = False,
              response_format: Any = None, auto_execute: bool = False) -> Response | StreamingResponse:
@@ -1497,11 +1674,22 @@ class AgentSession:
         # Apply the optional turn cap and high-threshold compression before adding a turn.
         self.history = self._agent.context.prepare_history(self.history, agent=self._agent)
 
+        is_web = getattr(self._agent, "client_type", "") == "GEMINI-WEB"
+        prior_history = list(self.history) if is_web else None
+
         # Build user message parts
         parts = [{"text": prompt}]
         if files:
             for fpath in files:
-                parts.append(self._agent._process_file(fpath))
+                if is_web:
+                    parts.append({"inlineFilePath": str(fpath)})
+                else:
+                    parts.append(self._agent._process_file(fpath))
+
+        replay_turns: list[dict[str, Any]] | None = None
+        if is_web and self._history_needs_replay():
+            self._ensure_web_state().reset_conversation()
+            replay_turns = prior_history
 
         self.history.append({"role": "user", "parts": parts})
 
@@ -1517,7 +1705,32 @@ class AgentSession:
             if stream:
                 if auto_execute:
                     raise ValueError("auto_execute is not supported with stream=True")
+                if is_web:
+                    return _gw.execute_stream(
+                        self._agent,
+                        prompt=prompt,
+                        files=files,
+                        state=self._ensure_web_state(),
+                        trace=self.history,
+                        prior_turns=replay_turns,
+                        on_done=lambda _sr: self._sync_snapshot(),
+                    )
                 return self._stream_chat()
+
+            if is_web:
+                result = _gw.execute_blocking(
+                    self._agent,
+                    prompt=prompt,
+                    files=files,
+                    state=self._ensure_web_state(),
+                    trace=self.history,
+                    prior_turns=replay_turns,
+                )
+                self._sync_snapshot()
+                if auto_execute:
+                    result = self._auto_execute_loop(result)
+                    self._sync_snapshot()
+                return result
 
             return self._blocking_chat(auto_execute)
         finally:
@@ -1627,6 +1840,9 @@ class AgentSession:
     def clear(self) -> None:
         """Clear conversation history for this session."""
         self.history = []
+        self._last_history_snapshot = []
+        if self._web_state is not None:
+            self._web_state.reset_conversation()
 
     def export_history(self, path: str, format: str = "auto") -> str:
         """
@@ -1668,36 +1884,70 @@ class Agent:
     def prompts_dir(self, value: str | Path):
         self._prompts_dir = Path(value)
 
+    @property
+    def prompts_dir(self) -> Path:
+        return getattr(self, "_prompts_dir", Path("prompts"))
+
+    @prompts_dir.setter
+    def prompts_dir(self, value: str | Path) -> None:
+        self._prompts_dir = Path(value)
+
     def __init__(self,
-                 model: str = "gemini-3.8-flash-high",
-                 prompts_dir: str = "prompts",
-                 client_type: str = "ANTIGRAVITY",
-                 primary_account: str | Path | None = None):
+                 model: str | None = None,
+                 prompts_dir: str | Path = "prompts",
+                 client_type: str = "GEMINI-WEB",
+                 primary_account: str | Path | None = None,
+                 *,
+                 cookies: object = None,
+                 at_token: str = "",
+                 email: str | None = None,
+                 locale: str = "en-US",
+                 search: bool = False,
+                 image_gen: bool = False,
+                 code_exec: bool = False,
+                 temp_chat: bool = False,
+                 response_format: Any = None):
         """
         Initialize the Agent.
 
+        Defaults to `client_type="GEMINI-WEB"` and `model="auto"` (`4 Hydrogen`
+        anonymously), requiring zero credentials out of the box.
+
         Args:
-            model (str): The model identifier to use. Availability depends on the `client_type`.
-                         Use `agent.show_available_models()` to see the valid list for your client.
-            prompts_dir (str): Directory where context/system prompt files are stored.
-            client_type (str): The client emulation mode ('ANTIGRAVITY' or 'CODEX').
-            primary_account (str | Path | None): Preferred credential to use as the initial active account.
-            Accepted forms:
-                - Email string (e.g. "user@gmail.com")
-                - Filename (e.g. "user@gmail.com.json")
-                - Absolute or relative Path to a credential JSON file
+            model (str | None): Model identifier or tier alias. Defaults per provider
+                (`"auto"` for `'GEMINI-WEB'`, `"gemini-3.8-flash-high"` for `'ANTIGRAVITY'`,
+                `"gpt-6.2-sol"` for `'CODEX'`). Call `agent.show_available_models()` to inspect.
+            prompts_dir (str | Path): Directory where context/system prompt files are stored.
+            client_type (str): `'GEMINI-WEB'` (default), `'ANTIGRAVITY'`, or `'CODEX'`.
+            primary_account (str | Path | None): Preferred credential email, filename, or path.
+            cookies: Optional cookie dict or raw HTTP `Cookie` header string (`GEMINI-WEB`).
+            at_token: Optional `SNlM0e` token (`GEMINI-WEB`).
+            email: Optional account label for cookie credentials (`GEMINI-WEB`).
+            locale: UI locale for Gemini Web requests (default `'en-US'`).
+            search: Enable Web Search grounding on Gemini Web requests.
+            image_gen: Enable Gemini Web image generation mode.
+            code_exec: Enable Gemini Web Python sandbox execution.
+            temp_chat: Enable temporary chat routing flag on Gemini Web.
+            response_format: Optional default Pydantic model or JSON Schema.
         """
 
         self.name: str | None = None # Auto-set by with_context() (e.g. "coder.md" / "coder.txt" → "coder"). Used as key in Agent.parallel() results.
-        self.model = model
         self.prompts_dir = prompts_dir
 
         self.data: Any = None  # User-defined payload, available in parallel handler via agent.data
 
         # Default Configuration
         self.system_prompt: str = "You are a helpful assistant."
-        self.response_format: Any | None = None
+        self.response_format: Any | None = response_format
         self.codex_reasoning_effort: str = "medium"  # Codex only: low/medium/high/xhigh
+
+        # Gemini Web options
+        self.locale: str = locale
+        self.search: bool = search
+        self.image_gen: bool = image_gen
+        self.code_exec: bool = code_exec
+        self.temp_chat: bool = temp_chat
+        self._base_web_cred: GeminiWebCredential | None = None
 
         # Session Management (lazy-initialized default session for backward compatibility)
         self._default_session: AgentSession | None = None
@@ -1718,22 +1968,78 @@ class Agent:
         ]
 
         # 1. Setup Client Configuration
-        self.client_type = client_type.upper()
+        self.client_type = (client_type or "GEMINI-WEB").upper()
         if self.client_type == "GEMINI-CLI":
-            raise ValueError("client_type 'GEMINI-CLI' is retired and no longer supported. Use 'ANTIGRAVITY' or 'CODEX'.")
+            raise ValueError("client_type 'GEMINI-CLI' is retired and no longer supported. Use 'GEMINI-WEB', 'ANTIGRAVITY', or 'CODEX'.")
         if self.client_type not in CLIENT_CONFIGS:
             raise ValueError(f"Invalid client_type. Must be one of {list(CLIENT_CONFIGS.keys())}")
 
+        if model is None:
+            if self.client_type == "GEMINI-WEB":
+                model = "auto"
+            elif self.client_type == "CODEX":
+                model = "gpt-6.2-sol"
+            else:
+                model = "gemini-3.8-flash-high"
+        self.model = model
+
+        if self.client_type == "GEMINI-WEB":
+            norm_m = _gw.normalize_model_key(model)
+            if norm_m.startswith(("gpt-", "codex-", "o1-", "o3-", "o4-")):
+                print(f"[Agent] Hint: '{model}' looks like a Codex model; pass client_type='CODEX' to route to Codex.", file=sys.stderr)
+            elif norm_m.startswith(("gemini-2", "gemini-3")) and norm_m not in MODELS:
+                print(f"[Agent] Hint: '{model}' is not a Gemini Web alias; routing to 'auto'. Pass client_type='ANTIGRAVITY' for legacy Antigravity models.", file=sys.stderr)
+
         config = CLIENT_CONFIGS[self.client_type]
-        self.CLIENT_ID = config["id"]
-        self.CLIENT_SECRET = config["secret"]
-        self.SCOPES = config["scopes"]
+        self.CLIENT_ID = config.get("id", "")
+        self.CLIENT_SECRET = config.get("secret", "")
+        self.SCOPES = config.get("scopes", [])
 
         # 2. Path Setup
         base_dir = Path(__file__).parent
         self.creds_dir = base_dir / ".credentials" / config["creds_folder"]
 
-        if self.client_type == "CODEX":
+        if self.client_type == "GEMINI-WEB":
+            self.CODE_ASSIST_ENDPOINT = "https://gemini.google.com"
+            self.CODE_ASSIST_API_VERSION = ""
+            self.BASE_URL = "https://gemini.google.com"
+
+            acct_key = email or (str(primary_account) if primary_account else None)
+            self._primary_creds_path = self._resolve_primary_credential_path(acct_key) if acct_key else None
+
+            if cookies or at_token:
+                web_cred = GeminiWebCredential(
+                    email=email or "cookie_user",
+                    cookies=_parse_web_cookies(cookies),
+                    at_token=at_token or "",
+                )
+                self.credential_pool = [web_cred]
+            else:
+                loaded_web: list[GeminiWebCredential] = []
+                if primary_account is not None:
+                    resolved = self._resolve_primary_credential_path(primary_account)
+                    if resolved is not None and not resolved.exists():
+                        # Fallback to stem match inside creds_dir before failing
+                        loaded_web = _load_web_creds(str(primary_account), creds_dir=self.creds_dir)
+                        if not loaded_web:
+                            raise ValueError(f"Primary credential not found: {resolved}")
+                    else:
+                        loaded_web = _load_web_creds(resolved, creds_dir=self.creds_dir)
+                elif email:
+                    loaded_web = _load_web_creds(email, creds_dir=self.creds_dir)
+
+                if loaded_web:
+                    all_web = _load_web_creds(creds_dir=self.creds_dir)
+                    seen_fp = {getattr(c, "_filepath", None) for c in loaded_web}
+                    self.credential_pool = loaded_web + [c for c in all_web if getattr(c, "_filepath", None) not in seen_fp]
+                else:
+                    saved_pool = _load_web_creds(creds_dir=self.creds_dir)
+                    self.credential_pool = saved_pool if saved_pool else [GeminiWebCredential()]
+
+            self.credentials = self.credential_pool[0]
+            self._base_web_cred = self.credentials
+
+        elif self.client_type == "CODEX":
             # --- Codex Provider Setup ---
             # Resolve primary credential path the same way Gemini does
             self._primary_creds_path = self._resolve_primary_credential_path(primary_account)
@@ -1747,13 +2053,13 @@ class Agent:
                 self.creds_dir.mkdir(parents=True, exist_ok=True)
                 raise ValueError(
                     f"No Codex credentials found in {self.creds_dir}. "
-                    f"Run 'python agents/auth/codex_auth.py' to generate them."
+                    f"Run 'python ai/auth/codex_auth.py' to generate them."
                 )
             self.credentials = self.credential_pool[0]
             self._refresh_codex_token(self.credentials)
 
         else:
-            # --- Gemini Provider Setup (unchanged) ---
+            # --- Antigravity Provider Setup ---
             self._primary_creds_path = self._resolve_primary_credential_path(primary_account)
 
             # API Endpoints
@@ -1777,10 +2083,13 @@ class Agent:
         # 5. Retry & Fallback Configuration
         self._current_cred_index = 0
         self._using_backup_model = False
-        self.backup_model = BACKUP_MODELS.get(self.client_type, {}).get(model)
+        self.backup_model = BACKUP_MODELS.get(self.client_type, {}).get(self.model)
 
         # 6. Cancellation Support
         self._cancel_event = threading.Event()
+        self._children: "weakref.WeakSet[Agent]" = weakref.WeakSet()
+        self._active_http_lock = threading.Lock()
+        self._active_http_responses: set[Any] = set()
         _LIVE_AGENTS.add(self)
 
         # 7. Initialize ToolKit and Context (must be after self is fully set up)
@@ -1817,7 +2126,7 @@ class Agent:
 
         # --- Shared immutable state (the expensive stuff) ---
         clone.model = self.model
-        clone.prompts_dir = self.prompts_dir
+        clone._prompts_dir = self.prompts_dir
         clone.client_type = self.client_type
         clone.CLIENT_ID = self.CLIENT_ID
         clone.CLIENT_SECRET = self.CLIENT_SECRET
@@ -1837,6 +2146,12 @@ class Agent:
         clone.system_prompt = self.system_prompt
         clone.response_format = self.response_format
         clone.codex_reasoning_effort = self.codex_reasoning_effort
+        clone.locale = getattr(self, "locale", "en-US")
+        clone.search = getattr(self, "search", False)
+        clone.image_gen = getattr(self, "image_gen", False)
+        clone.code_exec = getattr(self, "code_exec", False)
+        clone.temp_chat = getattr(self, "temp_chat", False)
+        clone._base_web_cred = getattr(self, "_base_web_cred", None)
         clone.safety_settings = [d.copy() for d in self.safety_settings]
 
         # --- Fresh mutable state (independent from parent) ---
@@ -1845,6 +2160,8 @@ class Agent:
         clone._current_cred_index = 0
         clone._using_backup_model = False
         clone._cancel_event = threading.Event()
+        clone._active_http_lock = threading.Lock()
+        clone._active_http_responses = set()
         _LIVE_AGENTS.add(clone)
         clone._tools_pending_init = False
         clone.tools = ToolKit(clone)
@@ -1863,7 +2180,7 @@ class Agent:
 
     def __repr__(self):
         name_str = f" name='{self.name}'" if self.name else ""
-        return f"<Agent{name_str} model='{self.model}' accounts={len(self.credential_pool)} tools={self.tools.count}>"
+        return f"<Agent{name_str} model='{self.model}' client='{self.client_type}' accounts={len(self.credential_pool)} tools={self.tools.count}>"
 
     # =========================================================================
     # SECTION 1A: SESSION MANAGEMENT
@@ -2083,6 +2400,8 @@ class Agent:
             # Only refresh if token is actually expired (mirrors Gemini's _ensure_active_token)
             if not creds.valid:
                 self._refresh_codex_token(creds)
+        elif isinstance(creds, GeminiWebCredential):
+            pass
         else:
             creds = self._ensure_active_token(creds)
 
@@ -2147,7 +2466,7 @@ class Agent:
     def _reset_credential_rotation(self):
         """Reset credential index to start fresh rotation."""
         self._current_cred_index = 0
-        if self.client_type != "CODEX":
+        if self.client_type not in ("CODEX", "GEMINI-WEB"):
             self.credentials = self._ensure_active_token(self.credential_pool[0])
 
     def _get_active_model(self) -> str:
@@ -2976,6 +3295,13 @@ class Agent:
 
         return new_agent
 
+    def tool(self, func: Callable | None = None, *, description: str | None = None) -> Callable:
+        """Decorator shorthand for `agent.tools.add(fn)`."""
+        def decorator(fn: Callable) -> Callable:
+            self.tools.add(fn, description=description)
+            return fn
+        return decorator(func) if func is not None else decorator
+
     def _build_tools_payload(self) -> list[dict[str, Any]]:
         """Build the tools array for the API request from ToolKit declarations."""
         if self.tools._declarations:
@@ -3303,6 +3629,8 @@ class Agent:
                 schema = rf["schema"]
             else:
                 schema = rf
+        else:
+            return self.tools._python_type_to_json_schema(rf)
 
         if not schema:
             return None
@@ -3432,25 +3760,27 @@ class Agent:
         """Resets the conversation history for the default session."""
         self._get_default_session().clear()
 
+    def reset(self):
+        """Alias for clear_memory()."""
+        self.clear_memory()
+
     def cancel(self):
         """
-        Cancel any running streaming operation.
+        Cancel any running blocking or streaming operation.
 
-        Call this to abort a running stream from another thread or signal handler.
-        The streaming iterator will raise AgentCancelled on the next iteration.
-
-        Example:
-            import signal
-
-            def handler(sig, frame):
-                agent.cancel()
-
-            signal.signal(signal.SIGINT, handler)
-
-            for chunk in agent.ask("Write a long essay", stream=True):
-                print(chunk.text, end="")
+        Call this to abort a running stream or request from another thread or signal handler.
+        Active operations will raise AgentCancelled promptly.
         """
         self._cancel_event.set()
+        lock = self.__dict__.get("_active_http_lock")
+        active = self.__dict__.get("_active_http_responses")
+        if lock is not None and active:
+            with lock:
+                for resp in list(active):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
         for child in list(self.__dict__.get("_children") or ()):
             child.cancel()
 
@@ -3538,6 +3868,8 @@ class Agent:
                         lines.append(f"```json\n{json.dumps(fr.get('response', {}), indent=2)}\n```")
                     elif "inlineData" in part:
                         lines.append(f"*[Attached file: {part.get('inlineData', {}).get('mimeType', 'unknown')}]*")
+                    elif "inlineFilePath" in part:
+                        lines.append(f"*[Attached file: {part['inlineFilePath']}]*")
 
                 lines.append("")
                 lines.append("---")
@@ -4326,6 +4658,22 @@ class Agent:
             self.response_format = response_format
 
         try:
+            if getattr(self, "client_type", "") == "GEMINI-WEB":
+                if stream and auto_execute:
+                    raise ValueError("auto_execute is not supported with stream=True")
+                parts = [{"text": prompt}]
+                if files:
+                    for fpath in files:
+                        parts.append({"inlineFilePath": str(fpath)})
+                trace: list[dict[str, Any]] = [{"role": "user", "parts": parts}]
+                web_state = _gw.new_web_state(self)
+                if stream:
+                    return _gw.execute_stream(self, prompt=prompt, files=files, state=web_state, trace=trace)
+                response = _gw.execute_blocking(self, prompt=prompt, files=files, state=web_state, trace=trace)
+                if auto_execute and response.has_tool_calls:
+                    response = self._stateless_auto_execute(response)
+                return response
+
             # Build initial trace for this call (stateless - not shared)
             parts = [{"text": prompt}]
             if files:
@@ -4451,6 +4799,21 @@ class Agent:
         Returns:
             Dict[str, Response]: A mapping of {prompt: Response}.
         """
+        if getattr(self, "client_type", "") == "GEMINI-WEB":
+            if not prompts:
+                return {}
+            results: dict[int, Response] = {}
+            with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+                futures = {pool.submit(self.ask, p, files=files): i for i, p in enumerate(prompts)}
+                for fut in as_completed(futures):
+                    i = futures[fut]
+                    try:
+                        res = fut.result()
+                        results[i] = res
+                    except Exception as exc:
+                        results[i] = Response(error=str(exc) or repr(exc))
+            return {prompts[i]: results[i] for i in range(len(prompts))}
+
         return asyncio.run(self._batch_process(prompts, files=files))
 
     def chat(self, prompt: str, files: list[str] = None, stream: bool = False,
@@ -4564,7 +4927,7 @@ class Agent:
         prompt: str,
         system_prompt: str | None = None,
         files: list[str] | None = None,
-        model: str = "gemini-3.1-flash-image",
+        model: str | None = None,
         aspect_ratio: str = "1:1",
         image_size: str = "4K",
         person_generation: str = "",
@@ -4609,6 +4972,19 @@ class Agent:
                 files=["photo.jpg"]
             )
         """
+        if getattr(self, "client_type", "") == "GEMINI-WEB":
+            return _gw.generate_image(
+                self,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                files=files,
+                model=model or "default",
+                aspect_ratio=aspect_ratio,
+                save_path=save_path,
+            )
+
+        effective_model = model or "gemini-3.1-flash-image"
+
         # Determine save directory
         save_dir = Path(save_path) if save_path else Path("./generated_images")
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -4616,7 +4992,7 @@ class Agent:
         # Run the async generation
         result = asyncio.run(self._generate_image(
             prompt,
-            model=model,
+            model=effective_model,
             system_prompt=system_prompt,
             files=files,
             aspect_ratio=aspect_ratio,
@@ -4844,11 +5220,14 @@ class Agent:
         except ValueError:
             return iso_time
 
-    def show_available_models(self):
+    def show_available_models(self, verbose: bool = False):
         """
-        Fetches the user quota to discover and list all available model IDs for the current client.
-        Does not show usage stats, only available model names.
+        Fetches and prints available models for the active client_type.
         """
+        if self.client_type == "GEMINI-WEB":
+            _gw.show_available_models(self, verbose=verbose)
+            return
+
         print(f"Fetching available models for client [{self.client_type}]...")
 
         if self.client_type == "CODEX":
@@ -5032,6 +5411,10 @@ class Agent:
                          If False, shows table for CURRENT account only.
         """
         model_filter = model_filter or self.model
+
+        if self.client_type == "GEMINI-WEB":
+            _gw.show_usage(self, model_filter=model_filter, pool=pool)
+            return
 
         if self.client_type == "CODEX":
             self._get_codex_usage()
