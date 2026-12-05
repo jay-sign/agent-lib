@@ -672,6 +672,11 @@ CLIENT_CONFIGS = {
 }
 
 # Antigravity API constants
+# Available endpoints (can be switched if needed):
+# - https://cloudcode-pa.googleapis.com (Production / Fallback)
+# - https://daily-cloudcode-pa.googleapis.com (Recommended / Primary)
+# - https://daily-cloudcode-pa.sandbox.googleapis.com (Sandbox)
+# - https://autopush-cloudcode-pa.sandbox.googleapis.com (Autopush Sandbox)
 ANTIGRAVITY_ENDPOINT_DAILY = "https://daily-cloudcode-pa.googleapis.com"
 ANTIGRAVITY_ENDPOINT_PROD = "https://cloudcode-pa.googleapis.com"
 ANTIGRAVITY_ENDPOINT_FALLBACKS = (
