@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-lib"
+version = "0.1.0"
+description = "Python agents with sessions, tool calling, streaming, and structured responses."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jay Singh" }]
+dependencies = [
+    "aiohttp>=3.9",
+    "requests>=2.31",
+    "pydantic>=2,<3",
+    "google-auth>=2",
+]
+
+[project.optional-dependencies]
+tools = ["markdownify"]
+browser = ["markdownify", "playwright"]
+instagram = ["markdownify", "instaloader"]
+local = ["huggingface-hub", "llama-cpp-python"]
+dev = ["build", "pytest>=8", "setuptools>=77", "wheel"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["agent_lib", "agent_lib.auth", "agent_lib.tools", "agent_lib.local_llms"]
+namespaces = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -ra"
+cache_dir = ".migration/pytest-cache"
+
+[tool.coverage.run]
+source = ["agent_lib"]
+data_file = ".migration/.coverage"

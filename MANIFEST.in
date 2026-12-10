@@ -1,0 +1,13 @@
+include .gitignore .gitattributes
+include src/agent_lib/README.md
+recursive-include tests *.py
+recursive-include examples *.py
+recursive-include docs *.md *.tsv
+prune .migration
+prune src/agent_lib/.credentials
+prune src/agent_lib/experimental
+prune src/agent_lib/exp_tools
+prune src/agent_lib/local_llms/models
+prune src/agent_lib/tools/thirdparty
+global-exclude *.pyc *.pyo *.session *.session-journal
+exclude src/agent_lib/tools/www.instagram.com.json
