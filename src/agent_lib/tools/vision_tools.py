@@ -5,7 +5,7 @@ Provides visual inspection tools allowing the agent to visually see and analyze
 rendered images and multi-angle scene snapshots via multimodal vision.
 
 Usage:
-    from tools.vision_tools import vision_tools
+    from agent_lib.tools.vision_tools import vision_tools
     agent.tools.include(vision_tools)
 """
 
@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ai import ToolCollection, ToolResponse
+from agent_lib import ToolCollection, ToolResponse
 
 
 vision_tools = ToolCollection()

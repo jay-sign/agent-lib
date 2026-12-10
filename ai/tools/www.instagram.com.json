@@ -1,9 +1,0 @@
-{
-  "page": {
-    "url": "https://www.instagram.com/rajasthanroyals/"
-  },
-  "error": {
-    "type": "unknown_error",
-    "message": "BrowserType.launch: Failed to launch chromium because executable doesn't exist at C:\\Users\\91907\\Desktop\\o5 Shape\\agents\\browsers\\chrome-win64\\chrome.exe"
-  }
-}

@@ -26,7 +26,7 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 # =============================================================================
 # Configuration

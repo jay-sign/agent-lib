@@ -13,7 +13,7 @@ A pragmatic Python agent client that defaults to **zero-credential Gemini Web (`
 
 ## Install and models
 
-The package lives in the `ai/` directory. From its parent directory, install its runtime dependencies:
+The package lives in the `src/agent_lib/` directory. From its parent directory, install its runtime dependencies:
 
 ```bash
 pip install aiohttp requests pydantic google-auth
@@ -22,7 +22,7 @@ pip install aiohttp requests pydantic google-auth
 By default, `Agent()` uses `client_type="GEMINI-WEB"` and `model="auto"` with **zero credentials required**:
 
 ```python
-from ai import Agent
+from agent_lib import Agent
 
 # Zero credentials required (defaults to GEMINI-WEB Auto -> 4 Hydrogen)
 agent = Agent()
@@ -53,19 +53,19 @@ You can optionally configure cookies for login-gated Gemini Web tiers (`4 Neon`,
 
 ```bash
 # Gemini Web cookies (optional)
-python ai/auth/gemini_web_auth.py
+python -m agent_lib.auth.gemini_web_auth
 
 # Codex (OpenAI OAuth)
-python ai/auth/codex_auth.py
+python -m agent_lib.auth.codex_auth
 
 # Antigravity (Google OAuth)
-python ai/auth/antigravity_auth.py
+python -m agent_lib.auth.antigravity_auth
 ```
 
-Credentials are saved under `ai/.credentials/{gemini_web,codex,antigravity}/`. Keep `.credentials/` private and never commit it.
+Credentials are saved under `agent_lib/.credentials/{gemini_web,codex,antigravity}/`. Keep `.credentials/` private and never commit it.
 
 ```python
-from ai import Agent
+from agent_lib import Agent
 
 # Codex
 agent = Agent(
@@ -140,7 +140,7 @@ print(response.text)
 Use `ToolResponse` when a tool needs to return files for the model to inspect.
 
 ```python
-from ai import ToolResponse
+from agent_lib import ToolResponse
 
 def capture_screen() -> ToolResponse:
     return ToolResponse(
@@ -151,10 +151,10 @@ def capture_screen() -> ToolResponse:
 
 ### Reusable tool collections
 
-`ToolCollection` keeps related tools together and can be included on an agent. The `ai.tools` package also exports several optional prebuilt collections.
+`ToolCollection` keeps related tools together and can be included on an agent. The `agent_lib.tools` package also exports several optional prebuilt collections.
 
 ```python
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 project_tools = ToolCollection()
 

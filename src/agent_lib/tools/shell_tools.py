@@ -9,7 +9,7 @@ Improved shell command execution with:
 - Streaming output
 
 Usage:
-    from tools.shell_tools import shell_tools
+    from agent_lib.tools.shell_tools import shell_tools
     agent.tools.include(shell_tools)
 """
 
@@ -27,7 +27,7 @@ from queue import Queue, Empty
 from typing import Any
 from uuid import uuid4
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # =============================================================================

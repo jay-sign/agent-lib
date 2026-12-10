@@ -8,7 +8,7 @@ Provides comprehensive file system operations:
 - Path utilities
 
 Usage:
-    from tools.file_tools import file_tools
+    from agent_lib.tools.file_tools import file_tools
     agent.tools.include(file_tools)
 """
 
@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # =============================================================================

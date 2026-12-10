@@ -36,7 +36,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 # Try to import code_search for AST-based editing
 try:

@@ -8,7 +8,7 @@ Provides structured task management with:
 - Priority management
 
 Usage:
-    from tools.task_tools import task_tools
+    from agent_lib.tools.task_tools import task_tools
     agent.tools.include(task_tools)
 """
 
@@ -24,7 +24,7 @@ from enum import Enum
 from typing import Any, Literal
 from uuid import uuid4
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # =============================================================================

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 # ─────────────────────────────────────────────
 # Import extraction engine from page_snapshot_tool
@@ -278,6 +278,9 @@ _session = BrowserSession()
 def _cleanup():
     """Auto-close browser on process exit."""
     global _browser_loop
+    # Importing tools alone must not create event-loop resources at shutdown.
+    if not _session.is_open and _browser_loop is None:
+        return
     if _session.is_open:
         try:
             if _browser_loop and not _browser_loop.is_closed():
@@ -616,7 +619,7 @@ def browser_screenshot(full_page: bool = False) -> dict:
         ToolResponse with the screenshot image attached
     """
     import tempfile
-    from ai import ToolResponse
+    from agent_lib import ToolResponse
 
     async def _shot():
         if not _session.is_open:

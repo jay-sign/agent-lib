@@ -8,11 +8,11 @@ Provides persistent memory across sessions with:
 - Categories for organization
 
 Usage:
-    from tools.memory_tools import memory_tools
+    from agent_lib.tools.memory_tools import memory_tools
     agent.tools.include(memory_tools)
     
     # Or standalone
-    from tools.memory_tools import MemoryManager
+    from agent_lib.tools.memory_tools import MemoryManager
     memory = MemoryManager()
     memory.store("project_context", "This is a Django app...")
     memory.recall("project_context")
@@ -31,7 +31,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # =============================================================================

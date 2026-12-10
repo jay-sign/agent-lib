@@ -8,7 +8,7 @@ Safe Python code execution with:
 - Output capture
 
 Usage:
-    from tools.python_tools import python_tools
+    from agent_lib.tools.python_tools import python_tools
     agent.tools.include(python_tools)
 """
 
@@ -24,7 +24,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from dataclasses import dataclass, field
 from typing import Any
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # =============================================================================

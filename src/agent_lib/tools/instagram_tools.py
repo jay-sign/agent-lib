@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 # =============================================================================
 # Try importing instaloader

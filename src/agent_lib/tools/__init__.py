@@ -4,15 +4,15 @@ Agent Tools Package
 Unified collection of all agent tools.
 
 Usage:
-    from tools import all_tools
+    from agent_lib.tools import all_tools
     agent.tools.include(all_tools)
     
     # Or import specific collections
-    from tools import memory_tools, task_tools, web_tools
+    from agent_lib.tools import memory_tools, task_tools, web_tools
 """
 
 from __future__ import annotations
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # Import all tool modules

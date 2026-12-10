@@ -1,11 +1,11 @@
 """
-ai/gemini_web.py — Native Gemini Web transport, session, and model-routing backend.
+agent_lib/gemini_web.py — Native Gemini Web transport, session, and model-routing backend.
 
 Provides zero-credential `gemini.google.com` inference (`4 Hydrogen` via `Auto`,
 or explicit `4 Neon` / `4 Carbon` with optional browser cookies), multimodal uploads
 via `push.clients6.google.com/upload/`, search grounding, Python code execution
 metadata, streaming chunks with `thought_topic` detection, and prompt-level
-function calling integrated directly with `ai.Agent`, `ai.AgentSession`, and `ai.ToolKit`.
+function calling integrated directly with `agent_lib.Agent`, `agent_lib.AgentSession`, and `agent_lib.ToolKit`.
 """
 
 from __future__ import annotations

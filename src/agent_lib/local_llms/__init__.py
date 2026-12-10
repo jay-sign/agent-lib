@@ -2,7 +2,7 @@
 local_llms — run local LLMs with zero external apps or servers.
 
 Quick start:
-    from ai.local_llms import LocalLLM
+    from agent_lib.local_llms import LocalLLM
 
     llm = LocalLLM("qwen3-4b")
     r   = llm.ask("What is a UV map?")
@@ -299,7 +299,7 @@ class LocalLLM:
     Models download automatically on first use and are cached forever.
 
     Usage:
-        from ai.local_llms import LocalLLM
+        from agent_lib.local_llms import LocalLLM
 
         llm = LocalLLM("qwen3-4b")
         llm.system_prompt = "You are a Blender Python expert."

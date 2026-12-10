@@ -18,7 +18,7 @@ Usage:
     results = searcher.search("def main", path="./src")
     
     # Use with agent ToolCollection
-    from agent import Agent
+    from agent_lib import Agent
     agent = Agent(...)
     agent.tools.include(search_tools)
 """
@@ -41,7 +41,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 
 # =============================================================================

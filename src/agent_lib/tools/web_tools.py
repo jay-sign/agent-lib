@@ -8,7 +8,7 @@ Provides web capabilities:
 - File downloads
 
 Usage:
-    from tools.web_tools import web_tools
+    from agent_lib.tools.web_tools import web_tools
     agent.tools.include(web_tools)
 """
 
@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
 
-from ai import ToolCollection
+from agent_lib import ToolCollection
 
 # Try to import requests for better HTTP handling
 try:

@@ -611,7 +611,7 @@ class ToolCollection:
 
     Example:
         # tools/file_tools.py
-        from agent import ToolCollection
+        from agent_lib import ToolCollection
 
         file_tools = ToolCollection()
 
@@ -625,8 +625,8 @@ class ToolCollection:
             ...
 
         # main.py
-        from agent import Agent
-        from tools.file_tools import file_tools
+        from agent_lib import Agent
+        from agent_lib.tools.file_tools import file_tools
 
         agent = Agent(...)
         agent.tools.include(file_tools)

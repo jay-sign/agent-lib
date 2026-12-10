@@ -778,7 +778,7 @@ class ToolCollection:
 
     Example:
         # tools/file_tools.py
-        from agent import ToolCollection
+        from agent_lib import ToolCollection
 
         file_tools = ToolCollection()
 
@@ -792,8 +792,8 @@ class ToolCollection:
             ...
 
         # main.py
-        from agent import Agent
-        from tools.file_tools import file_tools
+        from agent_lib import Agent
+        from agent_lib.tools.file_tools import file_tools
 
         agent = Agent(...)
         agent.tools.include(file_tools)
@@ -2087,7 +2087,7 @@ class Agent:
                 self.creds_dir.mkdir(parents=True, exist_ok=True)
                 raise ValueError(
                     f"No Codex credentials found in {self.creds_dir}. "
-                    f"Run 'python ai/auth/codex_auth.py' to generate them."
+                    f"Run 'python -m agent_lib.auth.codex_auth' to generate them."
                 )
             self.credentials = self.credential_pool[0]
             self._refresh_codex_token(self.credentials)

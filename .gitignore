@@ -1,0 +1,35 @@
+# Local migration records, original text backups, tooling and verification output.
+/.migration/
+
+# Environments and generated packaging/test output.
+/.venv/
+/build/
+/dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+
+# Keep the complete local copy, without staging private or generated state.
+.credentials/
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+credentials.json
+cookies.json
+src/agent_lib/tools/www.instagram.com.json
+src/agent_lib/tools/thirdparty/
+src/agent_lib/local_llms/models/
+
+# Retained local experiments, matching the original project's ignore rules.
+src/agent_lib/experimental/
+src/agent_lib/exp_tools/
+
+.DS_Store
+Thumbs.db
+desktop.ini

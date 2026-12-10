@@ -2,7 +2,7 @@
 Gemini Web Authentication & Session Bootstrap
 ==============================================
 Zero-configuration anonymous session bootstrap for `gemini.google.com` plus
-optional browser-cookie credential management in `ai/.credentials/gemini_web/`.
+optional browser-cookie credential management in `agent_lib/.credentials/gemini_web/`.
 
 Anonymous usage requires no setup: `bootstrap_session()` acquires fresh
 session cookies and live `WIZ_global_data` parameters from `/app`.
@@ -113,7 +113,7 @@ def _cred_path(email: str, creds_dir: Path | None = None) -> Path:
 
 
 def save(cred: GeminiWebCredential, creds_dir: Path | None = None) -> Path:
-    """Save Gemini Web cookie credentials to `ai/.credentials/gemini_web/<email>.json`."""
+    """Save Gemini Web cookie credentials to `agent_lib/.credentials/gemini_web/<email>.json`."""
     base = creds_dir or CREDS_DIR
     base.mkdir(parents=True, exist_ok=True)
     target = _cred_path(cred.email, base)
@@ -132,7 +132,7 @@ def load(
     email_or_path: Optional[Union[str, Path]] = None,
     creds_dir: Path | None = None,
 ) -> list[GeminiWebCredential]:
-    """Load saved cookie credentials from `creds_dir` (default: `ai/.credentials/gemini_web`)."""
+    """Load saved cookie credentials from `creds_dir` (default: `agent_lib/.credentials/gemini_web`)."""
     base = creds_dir or CREDS_DIR
     paths: list[Path] = []
     if email_or_path:
