@@ -42,8 +42,8 @@ except ImportError:
 # Configuration
 # =============================================================================
 
-_INSTAGRAM_USERNAME = "nn.data"
-_INSTAGRAM_PASSWORD = "NeuroNode?key=LsyezUYkRc4-n4W"
+_INSTAGRAM_USERNAME = "username"
+_INSTAGRAM_PASSWORD = "password"
 _SESSION_FILE = Path(__file__).parent / "insta.session"
 
 

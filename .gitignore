@@ -33,3 +33,5 @@ src/agent_lib/exp_tools/
 .DS_Store
 Thumbs.db
 desktop.ini
+src/agent_lib/tools/gmail_tools.py
+src/agent_lib/tools/instagram_tools.py

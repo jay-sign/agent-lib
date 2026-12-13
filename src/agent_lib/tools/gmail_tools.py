@@ -32,8 +32,8 @@ from agent_lib import ToolCollection
 # Configuration
 # =============================================================================
 
-_GMAIL_ADDRESS  = "neuronode.data@gmail.com"
-_GMAIL_APP_PASS = "zgeavriqqqkmwqex"   # spaces removed — IMAP doesn't need them
+_GMAIL_ADDRESS  = "email"
+_GMAIL_APP_PASS = "app_pass_token"   # spaces removed — IMAP doesn't need them
 _IMAP_HOST      = "imap.gmail.com"
 _IMAP_PORT      = 993
 
